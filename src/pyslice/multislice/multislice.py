@@ -1065,7 +1065,7 @@ def Propagate(
         xi = (offsets[position_ids, 0, None] + pixels[None, :]) % len(potential.kxs)
         yi = (offsets[position_ids, 1, None] + pixels[None, :]) % len(potential.kys)
 
-    if not onthefly:
+    if not onthefly or potential.layers_per_atom > 1:
         potential.build()
 
     if store_all_slices and stored_slice_indices is not None:
@@ -1091,7 +1091,7 @@ def Propagate(
         # ------------------------------------------------------------------
         # Transmission function:  t(r) = exp(i σ V(r, z))
         # ------------------------------------------------------------------
-        if onthefly:
+        if onthefly and potential.layers_per_atom == 1:
             potential_slice = potential._calculate_slice(z)
         else:
             potential_slice = potential.array[:, :, z]
