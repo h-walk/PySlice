@@ -27,7 +27,7 @@ potential_1 = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", laye
 potential_1.build()
 potential_1.plot(view="3d")
 ary_1=potential_1.array  # ".array" converts torch tensor to CPU numpy array automatically if required
-xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0.05)
+xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0.1)
 #i = np.where(zs < np.amin(positions[:,2])-.75)[0][-1]
 #j = np.where(zs > np.amax(positions[:,2])+.75)[0][0]
 #zs = zs[i:j]

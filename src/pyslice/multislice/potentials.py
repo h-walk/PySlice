@@ -443,7 +443,10 @@ class Potential:
             slice_positions_np = self._positions[indices]
             atomsx = backend.asarray(slice_positions_np[:, self.inplane_axis1])
             atomsy = backend.asarray(slice_positions_np[:, self.inplane_axis2])
-            atomsz = backend.asarray(slice_positions_np[:, self.slice_axis]) * 0 # force atoms onto layers for now. really ought to subtract layer's z so atomsz is a relative offset to the plane
+            atomsz = backend.asarray(slice_positions_np[:, self.slice_axis])
+            #atomsz *= 0 # for testing: can force atoms onto layers
+            atomsz -= self.zs[slice_idx] # atomsz should be a relative offset from this plane
+            print(slice_idx,atomsz,self.zs)
 
             shape_factor = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
@@ -482,7 +485,7 @@ class Potential:
         real_space = backend.ifft2(reciprocal,axes=(-2,-1))             # V(r) = iFFT{ S(q) * f_e(q) }
         if self.layers_per_atom > 1:
             real_space = backend.ifft(real_space,axes=0) # we iFFT'd y,z with -2,-1, but not x.
-            #real_space = backend.roll(real_space,-self.layers_per_atom//2,axis=2)
+            real_space = backend.roll(real_space,-self.layers_per_atom//2,axis=2) # TODO DO I DON'T I NEED ROLL? see tests/01_potentials_projections.py, try with varying grid_from_trajectory's slice_thickness and Potential's layers_per_atom
         real_space = backend.real(real_space)
 
         # Kirkland 2020 Eq. C.19 for V(x,y,z), track your constants (recall: _FE_TO_V 2πℏ²/m_e in V·Å²)
@@ -598,14 +601,15 @@ class Potential:
         elif view == "3d":
             from mpl_toolkits.mplot3d import Axes3D
             array_np = to_numpy(backend.absolute(self.array))
-            V_max = np.amax(array_np)**.5
+            V_max = np.amax(array_np)**.5 ; levels = np.linspace(0,1/100.,20)
 
             fig = plt.figure()
             ax = fig.add_subplot(projection='3d')
             X, Y = np.meshgrid(self.xs, self.ys)
             for k,z in enumerate(self.zs):
-                Z = z + array_np[:,:,k]**.5/V_max/100
-                contour = ax.contour(X, Y, Z.T, levels=20, cmap='inferno')
+                intensity = array_np[:,:,k]**.5/V_max
+                Z = z + intensity/100
+                contour = ax.contour(X, Y, Z.T, levels=levels+float(z), cmap='inferno')
                 if np.amax(array_np[:,:,k]) > 0:
                     print(k,z,np.amax(array_np[:,:,k]))
         ax.set_xlabel("x (Å)")
