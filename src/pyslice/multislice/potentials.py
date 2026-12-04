@@ -610,6 +610,7 @@ class Potential:
                     print(k,z,np.amax(array_np[:,:,k]))
         ax.set_xlabel("x (Å)")
         ax.set_ylabel("y (Å)")
+        ax.set_aspect("equal")
 
         if filename:
             plt.savefig(filename)
