@@ -16,7 +16,7 @@ types={1:"B",2:"N"}
 trajectory=Loader(dump,timestep=dt,atom_mapping=types).load()
 trajectory = trajectory.fold_positions_to_orthogonal_box()
 sxyz = trajectory.extent
-trajectory = trajectory.slice_positions(x_range=[0,sxyz[0]/80],y_range=[0,sxyz[1]/40])
+trajectory = trajectory.slice_positions(x_range=[0,sxyz[0]/20],y_range=[0,sxyz[1]/20])
 #trajectory.plot(view='xy')
 
 # TEST GENERATION OF THE POTENTIAL
