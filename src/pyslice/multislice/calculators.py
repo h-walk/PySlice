@@ -201,6 +201,7 @@ class MultisliceCalculator:
         ADF=False,
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
+        layers_per_atom = 1,
         **kwargs,
     ):
         """
@@ -341,6 +342,7 @@ class MultisliceCalculator:
         self.kth = kth                 # int: Δk=1/L, nk = nx. huge systems waste RAM with ultra-fine Δk. this sparsifies the exitwaves via ::kth
         self.ADF = ADF                 # bool or (inner,outer): allows on-the-fly calculation of the ADF signal
         self.skip_vacuum = skip_vacuum # bool: if True, we skip propagation of probes in locations where there are no atoms
+        self.layers_per_atom = layers_per_atom # >1 allows atoms' potential intensity to be distributed across layers
 
         # Set up spatial grids
         xs, ys, zs, lx, ly, lz = grid_from_trajectory(trajectory, sampling=sampling, slice_thickness=slice_thickness)
@@ -492,7 +494,7 @@ class MultisliceCalculator:
                 atom_type_names.append(self.element_map[atom_type])
             else:
                 atom_type_names.append(atom_type)
-        potential = Potential(self.xs, self.ys, self.zs, positions, atom_type_names, backend=b, kind="kirkland", slice_axis=self.slice_axis)
+        potential = Potential(self.xs, self.ys, self.zs, positions, atom_type_names, backend=b, kind="kirkland", slice_axis=self.slice_axis, layers_per_atom=self.layers_per_atom)
         potential.build()
         potential.flatten()
         import matplotlib.pyplot as plt
@@ -683,7 +685,7 @@ class MultisliceCalculator:
                             self.xs, self.ys, self.zs, positions, atom_type_names,
                             backend=b, kind="kirkland", slice_axis=self.slice_axis,
                             cache_dir=cache_file.parent if self.cache_potentials else None,
-                            frame_idx=frame_idx)
+                            frame_idx=frame_idx, layers_per_atom=self.layers_per_atom)
                         potential_static = potential._static_state()
                     else:
                         potential = Potential._from_static(potential_static, positions, frame_idx)

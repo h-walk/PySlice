@@ -281,9 +281,10 @@ class Potential:
         self.kys = backend.fftfreq(self.ny, d=self.dy)
         qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
 
-        layers_per_atom = (layers_per_atom//2)*2+1 # ensure odd: 1-->1, 2-->3, 3-->3, 4-->5, 5-->5 and so on
-        if layers_per_atom > 1:
-            self.kzs = backend.fftfreq(layers_per_atom, d=self.dz)
+        self.layers_per_atom = (layers_per_atom//2)*2+1 # ensure odd: 1-->1, 2-->3, 3-->3, 4-->5, 5-->5 and so on
+        self.kzs = None
+        if self.layers_per_atom > 1:
+            self.kzs = backend.fftfreq(self.layers_per_atom, d=self.dz)
             #print(self.kzs)
             qsq = qsq[:,:,None] + self.kzs[None,None,:] ** 2
 
@@ -331,7 +332,6 @@ class Potential:
         self._form_factors = form_factors # e.g. f_e(q), Kirkland 2020 Eq. C.15
         self._chunk_size = chunk_size
         self._set_frame(positions, frame_idx)
-        self.layers_per_atom = layers_per_atom
 
     def _set_frame(self, positions, frame_idx: Optional[int]) -> None:
         """Replace only frame-dependent state, retaining backend precision.
@@ -360,8 +360,8 @@ class Potential:
         names = ('_backend', 'xs', 'ys', 'zs', 'nx', 'ny', 'nz', 'dx', 'dy', 'dz',
                  'slice_axis', 'inplane_axis1', 'inplane_axis2', 'slice_coords',
                  'slice_spacing', 'n_slices', 'slice_period', '_slice_coords_np',
-                 'kxs', 'kys', '_cache_dir', '_atom_types', '_atom_z_np',
-                 '_unique_types', '_form_factors', '_chunk_size')
+                 'kxs', 'kys', 'kzs', '_cache_dir', '_atom_types', '_atom_z_np',
+                 '_unique_types', '_form_factors', '_chunk_size', 'layers_per_atom' )
         return {name: getattr(self, name) for name in names}
 
     @classmethod
@@ -522,7 +522,6 @@ class Potential:
         """Compute the full 3-D potential array."""
         if self.array is not None:
             return
-
         backend = self._backend
         potential = backend.zeros(
             (self.nx, self.ny, self.n_slices), dtype=backend.float_dtype)
