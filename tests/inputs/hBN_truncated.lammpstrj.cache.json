@@ -1,12 +1,1 @@
-{
-  "atom_mapping": {
-    "1": 5,
-    "2": 7
-  },
-  "mtime_ns": 1764341856032255769,
-  "ovitokwargs": {},
-  "schema": 2,
-  "sha256": "c3b2bd498abef534b39e93b5748fb0a9654e8aa68957b498183244967d56022f",
-  "size": 42906398,
-  "source": "/Users/harrisonwalker/Documents/Projects/PySlice/tests/inputs/hBN_truncated.lammpstrj"
-}
+{"arrays_sha256": {"atom_types": "4bda846a0db82df52bce358d2e0b7bd75c87d704140ec38d11f4eaad500d19b4", "box_matrix": "02b110fb7232891e9dd9987fd9ab2bd683370c6ec4becc79b5ae4be235858c19", "positions": "26a5d57eeb4d3245ff82b9cf0a9f6c1133771ad125bf0c3d0d61b02df0b9dec3", "velocities": "486c390368553aa1b207b94f20b12e9a2ea51bd30747b07c96192ca076a021fa"}, "atom_mapping": [[1, 5], [2, 7]], "cache_version": "v1-8bd3417f", "ovito_options": "{}", "source_sha256": "c3b2bd498abef534b39e93b5748fb0a9654e8aa68957b498183244967d56022f"}

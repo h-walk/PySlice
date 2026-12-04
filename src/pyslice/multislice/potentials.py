@@ -114,13 +114,13 @@ def kirkland_form_factor(qsq: any, Z: int, kirkland_params: any,
     Compute the Kirkland electron scattering form factor for element Z.
 
     Args:
-        qsq:             |q|² array, shape (nx, ny)
+        qsq:             |q|² array, shape (nx, ny) or (nx, ny, nz)
         Z:               Atomic number (1-based)
         kirkland_params: Parameter array, shape (103, 3, 4), on the correct device
         backend:         Active Backend instance
 
     Returns:
-        Form factor array with the same shape as qsq
+        Form factor array with the same shape as qsq, f_e(q)
     """
     ABCDs = kirkland_params[Z - 1]      # shape (3, 4)
     a = ABCDs[:, 0]                     # shape (3,)
@@ -128,16 +128,18 @@ def kirkland_form_factor(qsq: any, Z: int, kirkland_params: any,
     c = ABCDs[:, 2]
     d = ABCDs[:, 3]
 
+    N = len(qsq.shape)
     # Broadcast over spatial dimensions without storing repeated copies
-    a3 = a[:, None, None]
-    b3 = b[:, None, None]
-    c3 = c[:, None, None]
-    d3 = d[:, None, None]
-    qsq3 = qsq[None, :, :]
+    a3 = a[(..., *(None,)*N)] # appends N dimensions (was a3 = a[:, None, None] for the 2D case: term,nx,ny)
+    b3 = b[(..., *(None,)*N)]
+    c3 = c[(..., *(None,)*N)]
+    d3 = d[(..., *(None,)*N)]
+    qsq3 = qsq[(*(None,)*1,...)] # prepends 1 dimension (was qsq3 = qsq[None, :, :] for 2D case)
 
+    # Kirkland 2020 Eq. C.15, f_e(q) is electron scattering factor in reciprocal space
     term1 = backend.sum(a3 / (qsq3 + b3), axis=0)
     term2 = backend.sum(c3 * backend.exp(-d3 * qsq3), axis=0)
-    return term1 + term2
+    return term1 + term2 # shape (nx, ny)
 
 
 def grid_from_trajectory(trajectory, sampling: float = 0.1,
@@ -182,7 +184,7 @@ def grid_from_trajectory(trajectory, sampling: float = 0.1,
 # Potential
 # ---------------------------------------------------------------------------
 
-# Prefactor: 2πℏ²/m_e in V·Å²  (Kirkland Eq. C.1)
+# Prefactor: 2πℏ²/m_e in V·Å²
 _FE_TO_V = 47.87764737
 
 
@@ -225,6 +227,7 @@ class Potential:
             frame_idx: Optional[int] = None,
             chunk_size: int = 2000,
             device: Optional[str] = None,
+            layers_per_atom = 1,
     ):
         self._backend = make_backend(device) if backend is None else backend
         backend = self._backend
@@ -278,6 +281,12 @@ class Potential:
         self.kys = backend.fftfreq(self.ny, d=self.dy)
         qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
 
+        layers_per_atom = (layers_per_atom//2)*2+1 # ensure odd: 1-->1, 2-->3, 3-->3, 4-->5, 5-->5 and so on
+        if layers_per_atom > 1:
+            self.kzs = backend.fftfreq(layers_per_atom, d=self.dz)
+            #print(self.kzs)
+            qsq = qsq[:,:,None] + self.kzs[None,None,:] ** 2
+
         self._cache_dir = cache_dir
         self._frame_idx = frame_idx
 
@@ -305,7 +314,7 @@ class Potential:
         for at in unique_types:
             Z = _resolve_z(at)
             if kind == "kirkland":
-                form_factors[at] = kirkland_form_factor(qsq, Z, kirkland_params, backend)
+                form_factors[at] = kirkland_form_factor(qsq, Z, kirkland_params, backend) # f_e(q), Kirkland 2020 Eq. C.15
             elif kind == "gauss":
                 form_factors[at] = backend.exp(-qsq / 2.0)
             else:
@@ -319,9 +328,10 @@ class Potential:
         self._atom_types = atom_types
         self._atom_z_np = atom_z_np
         self._unique_types = unique_types
-        self._form_factors = form_factors
+        self._form_factors = form_factors # e.g. f_e(q), Kirkland 2020 Eq. C.15
         self._chunk_size = chunk_size
         self._set_frame(positions, frame_idx)
+        self.layers_per_atom = layers_per_atom
 
     def _set_frame(self, positions, frame_idx: Optional[int]) -> None:
         """Replace only frame-dependent state, retaining backend precision.
@@ -419,40 +429,66 @@ class Potential:
         if cache_file is not None and cache_file.exists():
             return backend.asarray(np.load(cache_file))
 
-        reciprocal = backend.zeros(
-            (self.nx, self.ny), dtype=backend.complex_dtype)
+        output_shape = [self.nx, self.ny]
+        if self.layers_per_atom > 1:
+            output_shape.append(self.layers_per_atom)
+
+        reciprocal = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
         for at in self._unique_types:
-            form_factor = self._form_factors[at]
+            form_factor = self._form_factors[at]                                # e.g. f_e(q), Kirkland 2020 Eq. C.15
             indices = self._slice_atom_indices[slice_idx][at]
             if not len(indices):
                 continue
             slice_positions_np = self._positions[indices]
             atomsx = backend.asarray(slice_positions_np[:, self.inplane_axis1])
             atomsy = backend.asarray(slice_positions_np[:, self.inplane_axis2])
+            atomsz = backend.asarray(slice_positions_np[:, self.slice_axis]) * 0 # force atoms onto layers for now. really ought to subtract layer's z so atomsz is a relative offset to the plane
 
-            shape_factor = backend.zeros(
-                (self.nx, self.ny), dtype=backend.complex_dtype)
+            shape_factor = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
             n_atoms = len(atomsx)
             for start in range(0, n_atoms, self._chunk_size):
                 end = min(start + self._chunk_size, n_atoms)
+
+                # how to place an atom's form factor f(x,y) at a position x,y? convolve with a delta function at x_atom,y_atom
+                # V = conv( delta(x_atom,y_atom), f(x,y) )
+                # and fourier convolution theorum says: conv(g(x),f(x)) = iFFT(g(k)*f(k)) = iFFT(FFT(g(x)*FFT(f(x))))
+                # and FFT(delta(x_atom))=-1j*2*pi*kx*x_atom
+                # and we're calling FFT(delta) S(q)
+                # S(q) = exp(−2πi kx x) summed over atoms  →  shape factor
+
                 atx = atomsx[start:end]
                 aty = atomsy[start:end]
 
-                # exp(−2πi kx x) summed over atoms  →  shape factor
                 expx = backend.exp(
                     -1j * 2 * np.pi * self.kxs[None, :] * atx[:, None])
                 expy = backend.exp(
                     -1j * 2 * np.pi * self.kys[None, :] * aty[:, None])
-                shape_factor += backend.einsum('ax,ay->xy', expx, expy)
 
+                if self.layers_per_atom == 1:
+                    shape_factor += backend.einsum('ax,ay->xy', expx, expy)
+
+                else:
+                    atz = atomsz[start:end]
+                    expz = backend.exp(
+                        -1j * 2 * np.pi * self.kzs[None, :] * atz[:, None])
+                    shape_factor += backend.einsum('ax,ay,az->xyz', expx, expy, expz)
+
+            # V(q)      = S(q)         * f_e(q)
             reciprocal += shape_factor * form_factor
 
         # Transform to real space and apply physical prefactor
-        real_space = backend.real(backend.ifft2(reciprocal))
-        # Kirkland Eq. C.1:  V_proj = (2πℏ²/m_e) / (dx·dy) × IFFT(S · f_e)
+        real_space = backend.ifft2(reciprocal,axes=(-2,-1))             # V(r) = iFFT{ S(q) * f_e(q) }
+        if self.layers_per_atom > 1:
+            real_space = backend.ifft(real_space,axes=0) # we iFFT'd y,z with -2,-1, but not x.
+            #real_space = backend.roll(real_space,-self.layers_per_atom//2,axis=2)
+        real_space = backend.real(real_space)
+
+        # Kirkland 2020 Eq. C.19 for V(x,y,z), track your constants (recall: _FE_TO_V 2πℏ²/m_e in V·Å²)
         result = real_space * _FE_TO_V / (self.dx * self.dy)
+        # DISCUSSION: are you weirded out by this being V(x,y,z) and not integral(V(x,y,z),dz)? I was. but if zs=[0] (all atoms falling on this infinitely-thin slice), kzs = [0], and it doesn't matter where the atom is: shape_factor's expz = [1]. we have simply "done a bad job" of sampling space, placing the full z-pixel's intensity on this one plane.
+        # Expansion to 3D:
 
         if cache_file is not None:
             np.save(cache_file, to_numpy(result))
@@ -494,7 +530,22 @@ class Potential:
             iterator = tqdm(iterator)
 
         for slice_idx in iterator:
-            potential[:, :, slice_idx] = self._calculate_slice(slice_idx)
+            potential_slice = self._calculate_slice(slice_idx)
+            if self.layers_per_atom > 1:
+                # SANITY CHECK: non-unity layers_per_atom should return a x,y,z which should sum across z to be close to the result from layers_per_atom == 1
+                #potential[:, :, slice_idx] = backend.sum(potential_slice, axis=-1)
+                #potential[:, :, slice_idx] = potential_slice[:,:,self.layers_per_atom//2]
+                # WHAT WE ACTUALLY WANT: distribute slices as appropriate:
+                for i in range(self.layers_per_atom):
+                    di = -self.layers_per_atom//2 + i + 1   # layers_per_atom=5, ii ranges -2 to 2
+                    ii = slice_idx + di
+                    ii = max(0,ii)                          # slice_idx = 0, ii = -2, add this to layer 0.
+                    ii = min(ii,self.n_slices-1)            # slice_idx = last, ii = 2, add this to last layer (N-1)
+                    #if slice_idx<10:
+                    #    print("slice_idx",slice_idx,", potential layer",ii,"gets slice layer",i)
+                    potential[:, :, ii] += potential_slice[:,:,i]
+            else:
+                potential[:, :, slice_idx] = potential_slice
 
         self.array = potential
 
@@ -522,26 +573,41 @@ class Potential:
             raise RuntimeError("Call build() before to_cpu().")
         return to_cpu(self.array)
 
-    def plot(self, filename: Optional[str] = None) -> None:
+    def plot(self, filename: Optional[str] = None, view='xy') -> None:
         """Plot the summed projected potential."""
         if self.array is None:
             self.build()
 
         import matplotlib.pyplot as plt
-
         backend = self._backend
-        array_np = to_numpy(
-            backend.sum(backend.absolute(self.array), axis=2)).T
 
-        extent = (
-            float(to_numpy(backend.amin(self.xs))),
-            float(to_numpy(backend.amax(self.xs))),
-            float(to_numpy(backend.amin(self.ys))),
-            float(to_numpy(backend.amax(self.ys))),
-        )
+        if view == "xy":
+            array_np = to_numpy(
+                backend.sum(backend.absolute(self.array), axis=2)).T
 
-        fig, ax = plt.subplots()
-        ax.imshow(array_np, cmap="inferno", extent=extent)
+            extent = (
+                float(to_numpy(backend.amin(self.xs))),
+                float(to_numpy(backend.amax(self.xs))),
+                float(to_numpy(backend.amin(self.ys))),
+                float(to_numpy(backend.amax(self.ys))),
+            )
+
+            fig, ax = plt.subplots()
+            ax.imshow(array_np, cmap="inferno", extent=extent)
+
+        elif view == "3d":
+            from mpl_toolkits.mplot3d import Axes3D
+            array_np = to_numpy(backend.absolute(self.array))
+            V_max = np.amax(array_np)**.5
+
+            fig = plt.figure()
+            ax = fig.add_subplot(projection='3d')
+            X, Y = np.meshgrid(self.xs, self.ys)
+            for k,z in enumerate(self.zs):
+                Z = z + array_np[:,:,k]**.5/V_max/100
+                contour = ax.contour(X, Y, Z.T, levels=20, cmap='inferno')
+                if np.amax(array_np[:,:,k]) > 0:
+                    print(k,z,np.amax(array_np[:,:,k]))
         ax.set_xlabel("x (Å)")
         ax.set_ylabel("y (Å)")
 
