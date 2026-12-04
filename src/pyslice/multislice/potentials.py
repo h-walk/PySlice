@@ -491,7 +491,7 @@ class Potential:
         # Kirkland 2020 Eq. C.19 for V(x,y,z), track your constants (recall: _FE_TO_V 2πℏ²/m_e in V·Å²)
         result = real_space * _FE_TO_V / (self.dx * self.dy)
         # DISCUSSION: are you weirded out by this being V(x,y,z) and not integral(V(x,y,z),dz)? I was. but if zs=[0] (all atoms falling on this infinitely-thin slice), kzs = [0], and it doesn't matter where the atom is: shape_factor's expz = [1]. we have simply "done a bad job" of sampling space, placing the full z-pixel's intensity on this one plane.
-        # Expansion to 3D:
+        # Expansion to 3D: simply include kzs according to how many layers you want to distribute intensity over. do NOT divide by dz (as we did for dx,dy). dividing by dx,dy takes us from "total intensity falling on this pixel" (binned: reduce your resolution, increase your intensity) which is the natural result of the FFT, to "average intensity" (pixels simply sample the intensity distribution, changing resolution does not change intensity). for dz, we actually do want integrated.
 
         if cache_file is not None:
             np.save(cache_file, to_numpy(result))
