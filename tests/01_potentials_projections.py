@@ -34,8 +34,8 @@ xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0
 #dz = zs[1]-zs[0]
 #lz += 1
 #zs = np.arange(lz//dz)*dz-.5
-print(zs,np.amin(positions[:,2]),np.amax(positions[:,2]))
-print(positions)
+#print(zs,np.amin(positions[:,2]),np.amax(positions[:,2]))
+#print(positions)
 potential_3 = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", layers_per_atom=11)
 potential_3.build()
 potential_3.plot(view="3d")

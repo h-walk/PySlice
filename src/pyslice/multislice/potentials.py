@@ -446,7 +446,7 @@ class Potential:
             atomsz = backend.asarray(slice_positions_np[:, self.slice_axis])
             #atomsz *= 0 # for testing: can force atoms onto layers
             atomsz -= self.zs[slice_idx] # atomsz should be a relative offset from this plane
-            print(slice_idx,atomsz,self.zs)
+            #print(slice_idx,atomsz,self.zs)
 
             shape_factor = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
@@ -610,8 +610,8 @@ class Potential:
                 intensity = array_np[:,:,k]**.5/V_max
                 Z = z + intensity/100
                 contour = ax.contour(X, Y, Z.T, levels=levels+float(z), cmap='inferno')
-                if np.amax(array_np[:,:,k]) > 0:
-                    print(k,z,np.amax(array_np[:,:,k]))
+                #if np.amax(array_np[:,:,k]) > 0:
+                #    print(k,z,np.amax(array_np[:,:,k]))
         ax.set_xlabel("x (Å)")
         ax.set_ylabel("y (Å)")
         ax.set_aspect("equal")
