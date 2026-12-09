@@ -588,8 +588,8 @@ class Potential:
             raise RuntimeError("Call build() before to_cpu().")
         return to_cpu(self.array)
 
-    def plot(self, filename: Optional[str] = None, view='xy') -> None:
-        """Plot the summed projected potential."""
+    def plot(self, filename: Optional[str] = None, view: Literal["xy", "3d"] = "xy") -> None:
+        """Plot the potential as an xy projection or as contours through depth."""
         if self.array is None:
             self.build()
 
@@ -611,19 +611,17 @@ class Potential:
             ax.imshow(array_np, cmap="inferno", extent=extent)
 
         elif view == "3d":
-            from mpl_toolkits.mplot3d import Axes3D
             array_np = to_numpy(backend.absolute(self.array))
-            V_max = np.amax(array_np)**.5 ; levels = np.linspace(0,1/100.,20)
+            xs, ys, zs = map(to_numpy, (self.xs, self.ys, self.zs))
+            grid_x, grid_y = np.meshgrid(xs, ys)
+            max_amplitude = np.sqrt(np.max(array_np)) or 1.0
+            levels = np.linspace(0, 0.01, 20)
 
             fig = plt.figure()
-            ax = fig.add_subplot(projection='3d')
-            X, Y = np.meshgrid(self.xs, self.ys)
-            for k,z in enumerate(self.zs):
-                intensity = array_np[:,:,k]**.5/V_max
-                Z = z + intensity/100
-                contour = ax.contour(X, Y, Z.T, levels=levels+float(z), cmap='inferno')
-                #if np.amax(array_np[:,:,k]) > 0:
-                #    print(k,z,np.amax(array_np[:,:,k]))
+            ax = fig.add_subplot(projection="3d")
+            for k, z in enumerate(zs):
+                height = 0.01 * np.sqrt(array_np[:, :, k]) / max_amplitude
+                ax.contour(grid_x, grid_y, (z + height).T, levels=z + levels, cmap="inferno")
         ax.set_xlabel("x (Å)")
         ax.set_ylabel("y (Å)")
         ax.set_aspect("equal")
