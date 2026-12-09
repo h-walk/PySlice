@@ -388,22 +388,27 @@ class Potential:
         return result
 
     def _index_slice_atoms(self) -> None:
-        """Index atoms once per frame while preserving the original slice rules.
+        """Index atoms once per frame by transverse potential window.
 
         Notes
         -----
-        Sorted wrapped coordinates allow binary searches for each slice's
-        original half-open bounds, including first/last-slice asymmetry and
-        roundoff-sized gaps or overlaps. Indices are restored to input order
-        inside each group so structure-factor chunking and summation order
-        remain unchanged. Storage scales with atom indices, not potential voxels.
+        The single-layer path retains the original half-open slice bounds.
+        For multilayer potentials, the two slice centers bracketing an atom
+        share its contribution with linear weights. Blending their windows
+        makes the deposited potential continuous as the atom moves in depth.
         """
         coords = self._positions[:, self.slice_axis]
         if self.slice_period > 0:
             coords = np.mod(coords, self.slice_period)
-        # Cast bounds as NumPy's comparisons against the coordinate array did.
-        bounds = np.asarray([self._slice_bounds(i) for i in range(self.n_slices)],
-                            dtype=coords.dtype)
+        if self.layers_per_atom > 1:
+            self._wrapped_slice_positions = coords
+            centers = self._slice_coords_np
+            bounds = np.column_stack((np.r_[0.0, centers[:-1]],
+                                      np.r_[centers[1:], self.slice_period]))
+        else:
+            bounds = [self._slice_bounds(i) for i in range(self.n_slices)]
+        # Match the precision of the atom coordinates during slice selection.
+        bounds = np.asarray(bounds, dtype=coords.dtype)
         self._slice_atom_indices = [{} for _ in range(self.n_slices)]
         for at in self._unique_types:
             mask = (np.asarray([t == at for t in self._atom_types], dtype=bool)
@@ -443,10 +448,12 @@ class Potential:
             slice_positions_np = self._positions[indices]
             atomsx = backend.asarray(slice_positions_np[:, self.inplane_axis1])
             atomsy = backend.asarray(slice_positions_np[:, self.inplane_axis2])
-            atomsz = backend.asarray(slice_positions_np[:, self.slice_axis])
-            #atomsz *= 0 # for testing: can force atoms onto layers
-            atomsz -= self.zs[slice_idx] # atomsz should be a relative offset from this plane
-            #print(slice_idx,atomsz,self.zs)
+            if self.layers_per_atom > 1:
+                atomsz = backend.asarray(slice_positions_np[:, self.slice_axis]) - self.zs[slice_idx]
+                centers = self._slice_coords_np
+                z = np.clip(self._wrapped_slice_positions[indices], centers[0], centers[-1])
+                distance = np.abs(z - centers[slice_idx])
+                weights = backend.asarray(np.maximum(0.0, 1.0 - distance / self.slice_spacing))
 
             shape_factor = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
@@ -476,6 +483,7 @@ class Potential:
                     atz = atomsz[start:end]
                     expz = backend.exp(
                         -1j * 2 * np.pi * self.kzs[None, :] * atz[:, None])
+                    expz = expz * weights[start:end, None]
                     shape_factor += backend.einsum('ax,ay,az->xyz', expx, expy, expz)
 
             # V(q)      = S(q)         * f_e(q)
