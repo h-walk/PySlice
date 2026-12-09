@@ -468,9 +468,10 @@ class Potential:
             atomsx = backend.asarray(slice_positions_np[:, self.inplane_axis1])
             atomsy = backend.asarray(slice_positions_np[:, self.inplane_axis2])
             if self.layers_per_atom > 1:
-                atomsz = backend.asarray(slice_positions_np[:, self.slice_axis]) - self.zs[slice_idx]
                 centers = self._slice_coords_np
-                z = np.clip(self._wrapped_slice_positions[indices], centers[0], centers[-1])
+                wrapped_z = self._wrapped_slice_positions[indices]
+                atomsz = backend.asarray(wrapped_z - centers[slice_idx])
+                z = np.clip(wrapped_z, centers[0], centers[-1])
                 distance = np.abs(z - centers[slice_idx])
                 weights = backend.asarray(np.maximum(0.0, 1.0 - distance / self.slice_spacing))
 

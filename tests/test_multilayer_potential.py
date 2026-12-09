@@ -118,3 +118,24 @@ def test_single_layer_cache_ignores_a_legacy_multilayer_file(tmp_path) -> None:
     potential.build()
     assert potential.to_numpy().shape == (8, 8, 1)
     assert np.any(potential.to_numpy())
+
+
+def test_multilayer_potential_is_invariant_under_periodic_z_images() -> None:
+    """Moving atoms to equivalent cells leaves the depth-resolved potential intact."""
+    backend = NumpyBackend()
+    xy = np.arange(24) * 0.2
+    dz = 0.1
+    zs = np.arange(40) * dz
+    positions = np.array([[2.0, 2.0, 2.035], [2.4, 2.2, 0.03], [1.2, 1.2, 3.95]])
+    translated = positions.copy()
+    translated[:, 2] += len(zs) * dz * np.array([1, -2, 3])
+    volumes = []
+    for coordinates in (positions, translated):
+        potential = Potential(
+            xy, xy, zs, coordinates, ["C", "C", "Si"],
+            backend=backend, layers_per_atom=11,
+        )
+        potential.build()
+        volumes.append(potential.to_numpy())
+
+    np.testing.assert_allclose(volumes[1], volumes[0], rtol=1e-12, atol=1e-10)
