@@ -1,12 +1,12 @@
 import numpy as np
 from pathlib import Path
 import logging
-from typing import Optional, Tuple, List, Union
+from typing import Literal, Optional, Tuple, List, Union
 from tqdm import tqdm
 import time, os
 import hashlib
 
-from .potentials import grid_from_trajectory, Potential
+from .potentials import Potential, _validate_projection, grid_from_trajectory
 from .multislice import Probe, PrismProbe, Propagate, create_batched_probes, _propagation_operators
 from .trajectory import Trajectory
 from ..postprocessing.wf_data import WFData
@@ -69,6 +69,7 @@ class MultisliceCalculator:
     _CACHE_VERSION = "v3-" + source_files_version([
         os.path.join(os.path.dirname(__file__), "multislice.py"),
         os.path.join(os.path.dirname(__file__), "potentials.py"),
+        os.path.join(os.path.dirname(__file__), "finite_projection.py"),
         os.path.join(os.path.dirname(__file__), "calculators.py"),
         os.path.join(os.path.dirname(os.path.dirname(__file__)), "backend.py"),
     ])
@@ -124,6 +125,7 @@ class MultisliceCalculator:
         """Return output-affecting settings included in cache identity."""
         return {
             "slice_axis": int(self.slice_axis),
+            "projection": self.projection,
             "dx": float(self.dx),
             "dy": float(self.dy),
             "max_kx": float(self.max_kx),
@@ -201,6 +203,7 @@ class MultisliceCalculator:
         ADF=False,
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
+        projection: Literal["infinite", "finite"] = "infinite",
         **kwargs,
     ):
         """
@@ -256,6 +259,10 @@ class MultisliceCalculator:
                 In ADF mode, :meth:`run` returns ``(WFData, HAADFData)``.
             skip_vacuum: Skip probe positions far from atoms when probe
                 cropping is active.
+            projection: The default "infinite" assigns each atom's full
+                projected potential to one slice. Use "finite" to integrate
+                the 3D Kirkland potential through each slice with periodic
+                images along z. This method evaluates every atom for each slab.
 
         Returns:
             None. The configured simulation state is stored on the calculator.
@@ -341,6 +348,8 @@ class MultisliceCalculator:
         self.kth = kth                 # int: Δk=1/L, nk = nx. huge systems waste RAM with ultra-fine Δk. this sparsifies the exitwaves via ::kth
         self.ADF = ADF                 # bool or (inner,outer): allows on-the-fly calculation of the ADF signal
         self.skip_vacuum = skip_vacuum # bool: if True, we skip propagation of probes in locations where there are no atoms
+        _validate_projection(projection)
+        self.projection = projection
 
         # Set up spatial grids
         xs, ys, zs, lx, ly, lz = grid_from_trajectory(trajectory, sampling=sampling, slice_thickness=slice_thickness)
@@ -492,7 +501,11 @@ class MultisliceCalculator:
                 atom_type_names.append(self.element_map[atom_type])
             else:
                 atom_type_names.append(atom_type)
-        potential = Potential(self.xs, self.ys, self.zs, positions, atom_type_names, backend=b, kind="kirkland", slice_axis=self.slice_axis)
+        potential = Potential(
+            self.xs, self.ys, self.zs, positions, atom_type_names,
+            backend=b, kind="kirkland", slice_axis=self.slice_axis,
+            projection=self.projection,
+        )
         potential.build()
         potential.flatten()
         import matplotlib.pyplot as plt
@@ -683,7 +696,9 @@ class MultisliceCalculator:
                             self.xs, self.ys, self.zs, positions, atom_type_names,
                             backend=b, kind="kirkland", slice_axis=self.slice_axis,
                             cache_dir=cache_file.parent if self.cache_potentials else None,
-                            frame_idx=frame_idx)
+                            frame_idx=frame_idx,
+                            projection=self.projection,
+                        )
                         potential_static = potential._static_state()
                     else:
                         potential = Potential._from_static(potential_static, positions, frame_idx)

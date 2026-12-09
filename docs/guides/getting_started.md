@@ -85,6 +85,11 @@ wave.show(filename="diffraction.png")         # calibrated axes, via sea-eco
 
 `wave` is a sea-eco `Signal`. Nothing was converted: see {doc}`sea_results`.
 
+By default, PySlice uses infinite projection and puts each atom's full
+projected potential into one slice. To use the 3D Kirkland potential, set
+`projection="finite"` in `calculator.setup()`. This integrates the potential
+through each slice with periodic images along the beam direction.
+
 ## Units, and the two that bite
 
 | Quantity | Unit |

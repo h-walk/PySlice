@@ -5,13 +5,15 @@ import logging
 from functools import lru_cache
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Literal, Optional, Union
 
 import numpy as np
 from tqdm import tqdm
 import importlib.resources as resources
 
 from pyslice.backend import Backend, make_backend, to_cpu, to_numpy
+
+from .finite_projection import _KirklandSlabProjector
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +184,20 @@ def grid_from_trajectory(trajectory, sampling: float = 0.1,
 # Potential
 # ---------------------------------------------------------------------------
 
-# Prefactor: 2πℏ²/m_e in V·Å²  (Kirkland Eq. C.1)
+# Prefactor: 2πℏ²/m_e in V·Å²
 _FE_TO_V = 47.87764737
+
+
+def _validate_projection(projection: Literal["infinite", "finite"]) -> None:
+    """Validate the axial projection mode.
+
+    Parameters
+    ----------
+    projection : {"infinite", "finite"}
+        Axial integration method.
+    """
+    if projection not in ("infinite", "finite"):
+        raise ValueError("projection must be 'infinite' or 'finite'.")
 
 
 class Potential:
@@ -210,6 +224,11 @@ class Potential:
         Frame index used to disambiguate cache filenames.
     chunk_size:
         Maximum number of atoms processed per structure-factor batch.
+    projection : {"infinite", "finite"}, optional
+        The default infinite projection puts each atom's full projected
+        potential into one slice. Finite projection integrates the 3D Kirkland
+        potential through each uniform slab with periodic images along z.
+        The slab faces are half a slice from each z center.
     """
 
     def __init__(
@@ -225,7 +244,14 @@ class Potential:
             frame_idx: Optional[int] = None,
             chunk_size: int = 2000,
             device: Optional[str] = None,
+            projection: Literal["infinite", "finite"] = "infinite",
     ):
+        _validate_projection(projection)
+        if projection == "finite" and kind != "kirkland":
+            raise ValueError("Use kind='kirkland' with projection='finite'.")
+
+        self.projection = projection
+        self._finite_projector = None
         self._backend = make_backend(device) if backend is None else backend
         backend = self._backend
 
@@ -270,13 +296,25 @@ class Potential:
         self.n_slices = len(self.slice_coords)
         self.slice_period = float(to_numpy(self.slice_coords[-1] + self.slice_spacing))
         self._slice_coords_np = to_numpy(self.slice_coords).copy()
+        if self.projection == "finite":
+            centers = np.asarray(to_numpy(zs), dtype=float)
+            if not np.isfinite(centers).all():
+                raise ValueError("Finite projection requires finite z centers.")
+            if self.n_slices > 1:
+                spacing = (centers[-1] - centers[0]) / (self.n_slices - 1)
+                offsets = np.arange(self.n_slices) * spacing
+                if spacing <= 0 or not np.allclose(centers - centers[0], offsets, rtol=2e-7, atol=1e-9):
+                    raise ValueError("Finite projection requires uniformly spaced, increasing z centers.")
+                self.dz = self.slice_spacing = spacing
+                centers = centers[0] + offsets
+            self._slice_coords_np = centers
+            self.slice_period = self.n_slices * self.dz
 
         # ----------------------------------------------------------------
         # k-space frequencies and |q|²
         # ----------------------------------------------------------------
         self.kxs = backend.fftfreq(self.nx, d=self.dx)
         self.kys = backend.fftfreq(self.ny, d=self.dy)
-        qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
 
         self._cache_dir = cache_dir
         self._frame_idx = frame_idx
@@ -298,28 +336,29 @@ class Potential:
         # ----------------------------------------------------------------
         # Precompute form factors (once per unique atom type)
         # ----------------------------------------------------------------
-        if kind == "kirkland":
-            kirkland_params = load_kirkland(backend)
-        
         form_factors = {}
-        for at in unique_types:
-            Z = _resolve_z(at)
+        if self.projection == "finite":
+            self._finite_projector = _KirklandSlabProjector(
+                backend, self.kxs, self.kys, self.dz, self.slice_period,
+                atom_z_np, _read_kirkland_table(kirkland_file), chunk_size,
+            )
+        else:
+            qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
             if kind == "kirkland":
-                form_factors[at] = kirkland_form_factor(qsq, Z, kirkland_params, backend)
-            elif kind == "gauss":
-                form_factors[at] = backend.exp(-qsq / 2.0)
-            else:
-                raise ValueError(f"Unknown scattering kind: {kind!r}")
+                kirkland_params = load_kirkland(backend)
+            for at in unique_types:
+                Z = _resolve_z(at)
+                if kind == "kirkland":
+                    form_factors[at] = kirkland_form_factor(qsq, Z, kirkland_params, backend)
+                elif kind == "gauss":
+                    form_factors[at] = backend.exp(-qsq / 2.0)
+                else:
+                    raise ValueError(f"Unknown scattering kind: {kind!r}")
 
-        # ----------------------------------------------------------------
-        # Store everything needed by _calculate_slice
-        # ----------------------------------------------------------------
-        # Keep one host snapshot for slice selection, not a device array that
-        # must be downloaded afresh for every element of every slice.
         self._atom_types = atom_types
         self._atom_z_np = atom_z_np
         self._unique_types = unique_types
-        self._form_factors = form_factors
+        self._form_factors = form_factors # e.g. f_e(q), Kirkland 2020 Eq. C.15
         self._chunk_size = chunk_size
         self._set_frame(positions, frame_idx)
 
@@ -333,10 +372,13 @@ class Potential:
         frame_idx : int or None
             Slice-cache frame identifier.
         """
-        self._positions = np.array(to_numpy(self._backend.asarray(positions)), copy=True)
         self._frame_idx = frame_idx
         self.array = None
-        self._index_slice_atoms()
+        if self._finite_projector is None:
+            self._positions = np.array(to_numpy(self._backend.asarray(positions)), copy=True)
+            self._index_slice_atoms()
+        else:
+            self._positions = np.array(to_numpy(positions), dtype=float, copy=True)
 
     def _static_state(self) -> dict:
         """Extract run-invariant geometry without retaining a frame's volume.
@@ -351,7 +393,8 @@ class Potential:
                  'slice_axis', 'inplane_axis1', 'inplane_axis2', 'slice_coords',
                  'slice_spacing', 'n_slices', 'slice_period', '_slice_coords_np',
                  'kxs', 'kys', '_cache_dir', '_atom_types', '_atom_z_np',
-                 '_unique_types', '_form_factors', '_chunk_size')
+                 '_unique_types', '_form_factors', '_chunk_size',
+                 'projection', '_finite_projector')
         return {name: getattr(self, name) for name in names}
 
     @classmethod
@@ -409,16 +452,40 @@ class Potential:
     # ------------------------------------------------------------------
 
     def _calculate_slice(self, slice_idx: int) -> any:
-        """Compute the projected potential for one slice."""
+        """Compute the projected potential for one destination slice."""
         backend = self._backend
         if self.array is not None:
             return self.array[:, :, slice_idx]
 
-        # Check cache
+        output_shape = (self.nx, self.ny)
+
         cache_file = self._cache_path(slice_idx)
         if cache_file is not None and cache_file.exists():
-            return backend.asarray(np.load(cache_file))
+            cached = np.load(cache_file)
+            if cached.shape == output_shape:
+                return backend.asarray(cached)
 
+        if self._finite_projector is None:
+            result = self._calculate_infinite_slice(slice_idx)
+        else:
+            reciprocal = self._finite_projector.reciprocal_slice(
+                self._positions, self._slice_coords_np[slice_idx],
+            )
+            result = backend.real(backend.ifft2(reciprocal)) * _FE_TO_V / (self.dx * self.dy)
+
+        if cache_file is not None:
+            np.save(cache_file, to_numpy(result))
+        return result
+
+    def _calculate_infinite_slice(self, slice_idx: int) -> Any:
+        """Assign the full projected potential of each atom to one slice.
+
+        Parameters
+        ----------
+        slice_idx : int
+            Index of the destination slice.
+        """
+        backend = self._backend
         reciprocal = backend.zeros(
             (self.nx, self.ny), dtype=backend.complex_dtype)
 
@@ -454,9 +521,6 @@ class Potential:
         # Kirkland Eq. C.1:  V_proj = (2πℏ²/m_e) / (dx·dy) × IFFT(S · f_e)
         result = real_space * _FE_TO_V / (self.dx * self.dy)
 
-        if cache_file is not None:
-            np.save(cache_file, to_numpy(result))
-
         return result
 
     def _slice_bounds(self, slice_idx: int):
@@ -472,8 +536,10 @@ class Potential:
     def _cache_path(self, slice_idx: int) -> Optional[Path]:
         if self._cache_dir is None:
             return None
-        return (self._cache_dir /
-                f"potential_{self._frame_idx}_{slice_idx}.npy")
+        stem = f"potential_{self._frame_idx}_{slice_idx}"
+        if self.projection == "finite":
+            stem += "_finite"
+        return self._cache_dir / f"{stem}.npy"
 
     # ------------------------------------------------------------------
     # Public API
@@ -522,28 +588,45 @@ class Potential:
             raise RuntimeError("Call build() before to_cpu().")
         return to_cpu(self.array)
 
-    def plot(self, filename: Optional[str] = None) -> None:
+    def plot(self, filename: Optional[str] = None, view='xy') -> None:
         """Plot the summed projected potential."""
         if self.array is None:
             self.build()
 
         import matplotlib.pyplot as plt
-
         backend = self._backend
-        array_np = to_numpy(
-            backend.sum(backend.absolute(self.array), axis=2)).T
 
-        extent = (
-            float(to_numpy(backend.amin(self.xs))),
-            float(to_numpy(backend.amax(self.xs))),
-            float(to_numpy(backend.amin(self.ys))),
-            float(to_numpy(backend.amax(self.ys))),
-        )
+        if view == "xy":
+            array_np = to_numpy(
+                backend.sum(backend.absolute(self.array), axis=2)).T
 
-        fig, ax = plt.subplots()
-        ax.imshow(array_np, cmap="inferno", extent=extent)
+            extent = (
+                float(to_numpy(backend.amin(self.xs))),
+                float(to_numpy(backend.amax(self.xs))),
+                float(to_numpy(backend.amin(self.ys))),
+                float(to_numpy(backend.amax(self.ys))),
+            )
+
+            fig, ax = plt.subplots()
+            ax.imshow(array_np, cmap="inferno", extent=extent)
+
+        elif view == "3d":
+            from mpl_toolkits.mplot3d import Axes3D
+            array_np = to_numpy(backend.absolute(self.array))
+            V_max = np.amax(array_np)**.5 ; levels = np.linspace(0,1/100.,20)
+
+            fig = plt.figure()
+            ax = fig.add_subplot(projection='3d')
+            X, Y = np.meshgrid(self.xs, self.ys)
+            for k,z in enumerate(self.zs):
+                intensity = array_np[:,:,k]**.5/V_max
+                Z = z + intensity/100
+                contour = ax.contour(X, Y, Z.T, levels=levels+float(z), cmap='inferno')
+                #if np.amax(array_np[:,:,k]) > 0:
+                #    print(k,z,np.amax(array_np[:,:,k]))
         ax.set_xlabel("x (Å)")
         ax.set_ylabel("y (Å)")
+        ax.set_aspect("equal")
 
         if filename:
             plt.savefig(filename)

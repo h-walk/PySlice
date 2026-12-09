@@ -14,6 +14,10 @@ types={1:"B",2:"N"}
 
 # LOAD MD OUTPUT
 trajectory=Loader(dump,timestep=dt,atom_mapping=types).load()
+trajectory = trajectory.fold_positions_to_orthogonal_box()
+sxyz = trajectory.extent
+trajectory = trajectory.slice_positions(x_range=[0,sxyz[0]/10],y_range=[0,sxyz[1]/10])
+#trajectory.plot(view='xy')
 
 # TEST GENERATION OF THE POTENTIAL
 positions = trajectory.positions[0]
@@ -23,9 +27,10 @@ potential = Potential(xs, ys, zs, positions, atom_types, kind="kirkland")
 potential.build()
 ary=potential.array  # ".array" converts torch tensor to CPU numpy array automatically if required
 print(ary.shape)
+potential.plot()
 differ(ary[::20,::20,::2],"outputs/potentials-test.npy","POTENTIAL")
 
-potential.plot("outputs/figs/01_potentials.png")
+
 
 #import matplotlib.pyplot as plt
 #fig, ax = plt.subplots()

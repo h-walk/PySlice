@@ -358,6 +358,10 @@ class Backend(ABC):
     def exp(self, x: Any) -> Any:
         return self.xp.exp(x)
 
+    def expm1(self, x: Any) -> Any:
+        """Compute exp(x) - 1 accurately for x close to zero."""
+        return self.xp.expm1(x)
+
     def log(self, x: Any) -> Any:
         return self.xp.log(x)
 
