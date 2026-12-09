@@ -81,7 +81,7 @@ def test_slice_indices_preserve_wrapping_boundaries_and_atom_order(backend, symb
                          4., 4.01, 1.2, 1.5]
     types = np.where(np.arange(100) % 2, 'Si', 'C') if symbols else np.arange(100) % 2 + 6
     potential = pm.Potential(np.arange(5.) * .6, np.arange(7.) * .5, zs,
-                             positions, types, backend=backend, chunk_size=3, projection="windowed")
+                             positions, types, backend=backend, chunk_size=3, projection="infinite")
     coords = np.mod(potential._positions[:, 2], potential.slice_period)
     for z in range(potential.n_slices):
         lo, hi = potential._slice_bounds(z)
@@ -135,7 +135,7 @@ def test_indexed_potentials_match_reference_without_per_slice_host_downloads(bac
     types = np.where(np.arange(len(positions)) % 2, 'Si', 'C')
     potential = pm.Potential(np.arange(5.) * .6, np.arange(7.) * .5,
                              np.arange(5.) * .4, positions, types,
-                             backend=backend, chunk_size=3, projection="windowed")
+                             backend=backend, chunk_size=3, projection="infinite")
     expected = [_reference_slice(potential, z) for z in range(5)]
 
     def no_host_download(*args):
@@ -378,7 +378,7 @@ def test_run_reuses_operators_and_streams_frame_output(backend, tmp_path, monkey
     calc.setup(trajectory, sampling=.5, slice_thickness=.5, aperture=10.,
                probe_xs=[1., 2., 3.], probe_ys=[2.], loop_probes=2,
                return_layers=[1., 2.], use_memmap=memmap,
-               cache_wavefunctions=disk_cache, save_path=tmp_path, projection='windowed')
+               cache_wavefunctions=disk_cache, save_path=tmp_path, projection='infinite')
     builds, forms, zeros, uploads = [], [], [], []
     operators = cm._propagation_operators
     form_factor = pm.kirkland_form_factor

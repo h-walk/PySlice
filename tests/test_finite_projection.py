@@ -54,7 +54,7 @@ def test_finite_slabs_sum_to_full_projection(n_slices: int) -> None:
     positions = [[0.7, 1.3, 0.025], [2.1, 0.6, 1.33]]
     potentials = [
         Potential(xy, xy, z, positions, ["C", "Si"], backend=backend, projection=projection)
-        for projection in ("windowed", "finite")
+        for projection in ("infinite", "finite")
     ]
     for potential in potentials:
         potential.build()
@@ -95,7 +95,7 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
         timestep=0.005,
     )
     calculators = []
-    for options in ({"projection": "windowed"}, {}, {"projection": "finite"}):
+    for options in ({"projection": "infinite"}, {}, {"projection": "finite"}):
         calc = MultisliceCalculator(force_cpu=True)
         calc.setup(
             trajectory, aperture=0, voltage_eV=100e3, sampling=0.2,

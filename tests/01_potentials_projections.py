@@ -27,7 +27,7 @@ if "generate" in steps or "propagate" in steps:
     positions = trajectory.positions[0]
     atom_types=trajectory.atom_types
     xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0.5)
-    potential_1 = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", projection="windowed")
+    potential_1 = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", projection="infinite")
     potential_1.build()
     potential_1.plot(view="3d")
     ary_1=potential_1.array  # ".array" converts torch tensor to CPU numpy array automatically if required
@@ -60,7 +60,7 @@ if "HAADF" in steps:
     probe_ys = np.linspace(0,trajectory.extent[1],16)
 
     calculator_1=MultisliceCalculator()
-    calculator_1.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=.5,probe_xs=probe_xs,probe_ys=probe_ys,projection="windowed")
+    calculator_1.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=.5,probe_xs=probe_xs,probe_ys=probe_ys,projection="infinite")
     exitwaves_1 = calculator_1.run()
     haadf_1=HAADFData(exitwaves_1)
     ary_1=haadf_1.calculateADF(preview=False) # use preview=True to view the collection angles of the ADF detector in reciprocal space
@@ -74,4 +74,3 @@ if "HAADF" in steps:
     haadf_N.plot()
 
     print(np.nanmax(np.asarray(ary_1)/np.asarray(ary_N)))
-

@@ -5,7 +5,7 @@ import logging
 from functools import lru_cache
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Any, Iterator, Literal, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 import numpy as np
 from tqdm import tqdm
@@ -116,13 +116,13 @@ def kirkland_form_factor(qsq: any, Z: int, kirkland_params: any,
     Compute the Kirkland electron scattering form factor for element Z.
 
     Args:
-        qsq:             |q|² array, shape (nx, ny) or (nx, ny, nz)
+        qsq:             |q|² array, shape (nx, ny)
         Z:               Atomic number (1-based)
         kirkland_params: Parameter array, shape (103, 3, 4), on the correct device
         backend:         Active Backend instance
 
     Returns:
-        Form factor array with the same shape as qsq, f_e(q)
+        Form factor array with the same shape as qsq
     """
     ABCDs = kirkland_params[Z - 1]      # shape (3, 4)
     a = ABCDs[:, 0]                     # shape (3,)
@@ -130,18 +130,16 @@ def kirkland_form_factor(qsq: any, Z: int, kirkland_params: any,
     c = ABCDs[:, 2]
     d = ABCDs[:, 3]
 
-    N = len(qsq.shape)
     # Broadcast over spatial dimensions without storing repeated copies
-    a3 = a[(..., *(None,)*N)] # appends N dimensions (was a3 = a[:, None, None] for the 2D case: term,nx,ny)
-    b3 = b[(..., *(None,)*N)]
-    c3 = c[(..., *(None,)*N)]
-    d3 = d[(..., *(None,)*N)]
-    qsq3 = qsq[(*(None,)*1,...)] # prepends 1 dimension (was qsq3 = qsq[None, :, :] for 2D case)
+    a3 = a[:, None, None]
+    b3 = b[:, None, None]
+    c3 = c[:, None, None]
+    d3 = d[:, None, None]
+    qsq3 = qsq[None, :, :]
 
-    # Kirkland 2020 Eq. C.15, f_e(q) is electron scattering factor in reciprocal space
     term1 = backend.sum(a3 / (qsq3 + b3), axis=0)
     term2 = backend.sum(c3 * backend.exp(-d3 * qsq3), axis=0)
-    return term1 + term2 # shape (nx, ny)
+    return term1 + term2
 
 
 def grid_from_trajectory(trajectory, sampling: float = 0.1,
@@ -190,39 +188,16 @@ def grid_from_trajectory(trajectory, sampling: float = 0.1,
 _FE_TO_V = 47.87764737
 
 
-def _normalize_layers_per_atom(layers_per_atom: int) -> int:
-    """Return the positive odd width of the axial potential window.
+def _validate_projection(projection: Literal["infinite", "finite"]) -> None:
+    """Validate the axial projection mode.
 
     Parameters
     ----------
-    layers_per_atom : int
-        Requested width. An even width rounds up to center the window on
-        a slice plane.
+    projection : {"infinite", "finite"}
+        Axial integration method.
     """
-    if (isinstance(layers_per_atom, (bool, np.bool_))
-            or not isinstance(layers_per_atom, (int, np.integer))
-            or layers_per_atom < 1):
-        raise ValueError("layers_per_atom must be a positive integer; use 1 for projected potentials.")
-    return 2 * (int(layers_per_atom) // 2) + 1
-
-
-def _validate_projection(projection: Literal["windowed", "finite"], layers_per_atom: int) -> None:
-    """Validate the slicing method and its compatible window width.
-
-    Parameters
-    ----------
-    projection : {"windowed", "finite"}
-        Axial projection method.
-    layers_per_atom : int
-        Normalized axial window width.
-    """
-    if projection not in ("windowed", "finite"):
-        raise ValueError("projection must be 'windowed' or 'finite'.")
-    if projection == "finite" and layers_per_atom != 1:
-        raise ValueError(
-            "Use layers_per_atom=1 for finite projection or "
-            "set projection='windowed' for multilayer windows."
-        )
+    if projection not in ("infinite", "finite"):
+        raise ValueError("projection must be 'infinite' or 'finite'.")
 
 
 class Potential:
@@ -249,15 +224,12 @@ class Potential:
         Frame index used to disambiguate cache filenames.
     chunk_size:
         Maximum number of atoms processed per structure-factor batch.
-    layers_per_atom : int, optional
-        Axial potential window width in slices. Even widths round up to the
-        next odd width. Applies to the windowed method.
-    projection : {"windowed", "finite"}, optional
+    projection : {"infinite", "finite"}, optional
         Finite projection is the default for Kirkland potentials. It integrates
         each uniform slab with periodic images along z. The slab faces are half
-        a slice from each z center. The windowed method uses single-slice or
-        multilayer projection depending on layers_per_atom and is the default
-        for Gaussian potentials.
+        a slice from each z center. Infinite projection puts each atom's full
+        projected potential into one slice and is the default for Gaussian
+        potentials.
     """
 
     def __init__(
@@ -273,13 +245,11 @@ class Potential:
             frame_idx: Optional[int] = None,
             chunk_size: int = 2000,
             device: Optional[str] = None,
-            layers_per_atom: int = 1,
-            projection: Optional[Literal["windowed", "finite"]] = None,
+            projection: Optional[Literal["infinite", "finite"]] = None,
     ):
         if projection is None:
-            projection = "finite" if kind == "kirkland" else "windowed"
-        self.layers_per_atom = _normalize_layers_per_atom(layers_per_atom)
-        _validate_projection(projection, self.layers_per_atom)
+            projection = "finite" if kind == "kirkland" else "infinite"
+        _validate_projection(projection)
         if projection == "finite" and kind != "kirkland":
             raise ValueError("Use kind='kirkland' with projection='finite'.")
 
@@ -348,9 +318,6 @@ class Potential:
         # ----------------------------------------------------------------
         self.kxs = backend.fftfreq(self.nx, d=self.dx)
         self.kys = backend.fftfreq(self.ny, d=self.dy)
-        self.kzs = None
-        if self.layers_per_atom > 1:
-            self.kzs = backend.fftfreq(self.layers_per_atom, d=self.dz)
 
         self._cache_dir = cache_dir
         self._frame_idx = frame_idx
@@ -380,8 +347,6 @@ class Potential:
             )
         else:
             qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
-            if self.kzs is not None:
-                qsq = qsq[:, :, None] + self.kzs[None, None, :] ** 2
             if kind == "kirkland":
                 kirkland_params = load_kirkland(backend)
             for at in unique_types:
@@ -430,8 +395,8 @@ class Potential:
         names = ('_backend', 'xs', 'ys', 'zs', 'nx', 'ny', 'nz', 'dx', 'dy', 'dz',
                  'slice_axis', 'inplane_axis1', 'inplane_axis2', 'slice_coords',
                  'slice_spacing', 'n_slices', 'slice_period', '_slice_coords_np',
-                 'kxs', 'kys', 'kzs', '_cache_dir', '_atom_types', '_atom_z_np',
-                 '_unique_types', '_form_factors', '_chunk_size', 'layers_per_atom',
+                 'kxs', 'kys', '_cache_dir', '_atom_types', '_atom_z_np',
+                 '_unique_types', '_form_factors', '_chunk_size',
                  'projection', '_finite_projector')
         return {name: getattr(self, name) for name in names}
 
@@ -459,27 +424,22 @@ class Potential:
         return result
 
     def _index_slice_atoms(self) -> None:
-        """Index atoms once per frame by transverse potential window.
+        """Index atoms once per frame while preserving the original slice rules.
 
         Notes
         -----
-        The single-layer path retains the original half-open slice bounds.
-        For multilayer potentials, the two slice centers bracketing an atom
-        share its contribution with linear weights. Blending their windows
-        makes the deposited potential continuous as the atom moves in depth.
+        Sorted wrapped coordinates allow binary searches for each slice's
+        original half-open bounds, including first/last-slice asymmetry and
+        roundoff-sized gaps or overlaps. Indices are restored to input order
+        inside each group so structure-factor chunking and summation order
+        remain unchanged. Storage scales with atom indices, not potential voxels.
         """
         coords = self._positions[:, self.slice_axis]
         if self.slice_period > 0:
             coords = np.mod(coords, self.slice_period)
-        if self.layers_per_atom > 1:
-            self._wrapped_slice_positions = coords
-            centers = self._slice_coords_np
-            bounds = np.column_stack((np.r_[0.0, centers[:-1]],
-                                      np.r_[centers[1:], self.slice_period]))
-        else:
-            bounds = [self._slice_bounds(i) for i in range(self.n_slices)]
-        # Match the precision of the atom coordinates during slice selection.
-        bounds = np.asarray(bounds, dtype=coords.dtype)
+        # Cast bounds as NumPy's comparisons against the coordinate array did.
+        bounds = np.asarray([self._slice_bounds(i) for i in range(self.n_slices)],
+                            dtype=coords.dtype)
         self._slice_atom_indices = [{} for _ in range(self.n_slices)]
         for at in self._unique_types:
             mask = (np.asarray([t == at for t in self._atom_types], dtype=bool)
@@ -495,14 +455,12 @@ class Potential:
     # ------------------------------------------------------------------
 
     def _calculate_slice(self, slice_idx: int) -> any:
-        """Return a projected slice or an unassembled multilayer window."""
+        """Compute the projected potential for one destination slice."""
         backend = self._backend
         if self.array is not None:
             return self.array[:, :, slice_idx]
 
         output_shape = (self.nx, self.ny)
-        if self.layers_per_atom > 1:
-            output_shape += (self.layers_per_atom,)
 
         cache_file = self._cache_path(slice_idx)
         if cache_file is not None and cache_file.exists():
@@ -511,7 +469,7 @@ class Potential:
                 return backend.asarray(cached)
 
         if self._finite_projector is None:
-            result = self._calculate_window(slice_idx, output_shape)
+            result = self._calculate_infinite_slice(slice_idx)
         else:
             reciprocal = self._finite_projector.reciprocal_slice(
                 self._positions, self._slice_coords_np[slice_idx],
@@ -522,80 +480,49 @@ class Potential:
             np.save(cache_file, to_numpy(result))
         return result
 
-    def _calculate_window(self, slice_idx: int, output_shape: tuple[int, ...]) -> Any:
-        """Calculate the projected plane or its unassembled multilayer window.
+    def _calculate_infinite_slice(self, slice_idx: int) -> Any:
+        """Assign the full projected potential of each atom to one slice.
 
         Parameters
         ----------
         slice_idx : int
-            Index of the source slice or window center.
-        output_shape : tuple of int
-            Transverse grid shape, optionally followed by the window width.
+            Index of the destination slice.
         """
         backend = self._backend
-        reciprocal = backend.zeros(output_shape, dtype=backend.complex_dtype)
+        reciprocal = backend.zeros(
+            (self.nx, self.ny), dtype=backend.complex_dtype)
 
         for at in self._unique_types:
-            form_factor = self._form_factors[at]                                # e.g. f_e(q), Kirkland 2020 Eq. C.15
+            form_factor = self._form_factors[at]
             indices = self._slice_atom_indices[slice_idx][at]
             if not len(indices):
                 continue
             slice_positions_np = self._positions[indices]
             atomsx = backend.asarray(slice_positions_np[:, self.inplane_axis1])
             atomsy = backend.asarray(slice_positions_np[:, self.inplane_axis2])
-            if self.layers_per_atom > 1:
-                centers = self._slice_coords_np
-                wrapped_z = self._wrapped_slice_positions[indices]
-                atomsz = backend.asarray(wrapped_z - centers[slice_idx])
-                z = np.clip(wrapped_z, centers[0], centers[-1])
-                distance = np.abs(z - centers[slice_idx])
-                weights = backend.asarray(np.maximum(0.0, 1.0 - distance / self.slice_spacing))
 
-            shape_factor = backend.zeros(output_shape, dtype=backend.complex_dtype)
+            shape_factor = backend.zeros(
+                (self.nx, self.ny), dtype=backend.complex_dtype)
 
             n_atoms = len(atomsx)
             for start in range(0, n_atoms, self._chunk_size):
                 end = min(start + self._chunk_size, n_atoms)
-
-                # how to place an atom's form factor f(x,y) at a position x,y? convolve with a delta function at x_atom,y_atom
-                # V = conv( delta(x_atom,y_atom), f(x,y) )
-                # and fourier convolution theorum says: conv(g(x),f(x)) = iFFT(g(k)*f(k)) = iFFT(FFT(g(x)*FFT(f(x))))
-                # and FFT(delta(x_atom))=-1j*2*pi*kx*x_atom
-                # and we're calling FFT(delta) S(q)
-                # S(q) = exp(−2πi kx x) summed over atoms  →  shape factor
-
                 atx = atomsx[start:end]
                 aty = atomsy[start:end]
 
+                # exp(−2πi kx x) summed over atoms  →  shape factor
                 expx = backend.exp(
                     -1j * 2 * np.pi * self.kxs[None, :] * atx[:, None])
                 expy = backend.exp(
                     -1j * 2 * np.pi * self.kys[None, :] * aty[:, None])
+                shape_factor += backend.einsum('ax,ay->xy', expx, expy)
 
-                if self.layers_per_atom == 1:
-                    shape_factor += backend.einsum('ax,ay->xy', expx, expy)
-
-                else:
-                    atz = atomsz[start:end]
-                    expz = backend.exp(
-                        -1j * 2 * np.pi * self.kzs[None, :] * atz[:, None])
-                    expz = expz * weights[start:end, None]
-                    shape_factor += backend.einsum('ax,ay,az->xyz', expx, expy, expz)
-
-            # V(q)      = S(q)         * f_e(q)
             reciprocal += shape_factor * form_factor
 
         # Transform to real space and apply physical prefactor
-        real_space = backend.ifft2(reciprocal,axes=(-2,-1))             # V(r) = iFFT{ S(q) * f_e(q) }
-        if self.layers_per_atom > 1:
-            real_space = backend.ifft(real_space,axes=0) # we iFFT'd y,z with -2,-1, but not x.
-            real_space = backend.roll(real_space, self.layers_per_atom // 2, axis=2)
-        real_space = backend.real(real_space)
-
-        # Kirkland 2020 Eq. C.19 for V(x,y,z), track your constants (recall: _FE_TO_V 2πℏ²/m_e in V·Å²)
+        real_space = backend.real(backend.ifft2(reciprocal))
+        # Kirkland Eq. C.1:  V_proj = (2πℏ²/m_e) / (dx·dy) × IFFT(S · f_e)
         result = real_space * _FE_TO_V / (self.dx * self.dy)
-        # DISCUSSION: are you weirded out by this being V(x,y,z) and not integral(V(x,y,z),dz)? I was. but if zs=[0] (all atoms falling on this infinitely-thin slice), kzs = [0], and it doesn't matter where the atom is: shape_factor's expz = [1]. we have simply "done a bad job" of sampling space, placing the full z-pixel's intensity on this one plane.
-        # Expansion to 3D: simply include kzs according to how many layers you want to distribute intensity over. do NOT divide by dz (as we did for dx,dy). dividing by dx,dy takes us from "total intensity falling on this pixel" (binned: reduce your resolution, increase your intensity) which is the natural result of the FFT, to "average intensity" (pixels simply sample the intensity distribution, changing resolution does not change intensity). for dz, we actually do want integrated.
 
         return result
 
@@ -613,47 +540,9 @@ class Potential:
         if self._cache_dir is None:
             return None
         stem = f"potential_{self._frame_idx}_{slice_idx}"
-        if self.layers_per_atom > 1:
-            stem += f"_layers_{self.layers_per_atom}"
         if self.projection == "finite":
             stem += "_finite"
         return self._cache_dir / f"{stem}.npy"
-
-    def _iter_slices(self) -> Iterator[Any]:
-        """Yield finished potential planes in propagation order.
-
-        Yields
-        ------
-        array_like
-            The projected potential for one destination slice.
-
-        Notes
-        -----
-        For a window with radius r, a destination is complete after its last
-        contributing source, r slices ahead. The buffer therefore grows with
-        the window width. Contributions past a surface accumulate in the
-        first or last plane, as in the assembled potential.
-        """
-        if self.array is not None or self.layers_per_atom == 1:
-            for slice_idx in range(self.n_slices):
-                yield self._calculate_slice(slice_idx)
-            return
-
-        backend = self._backend
-        radius = self.layers_per_atom // 2
-        pending = {}
-        for source in range(self.n_slices):
-            window = self._calculate_slice(source)
-            for layer in range(self.layers_per_atom):
-                destination = min(max(source + layer - radius, 0), self.n_slices - 1)
-                if destination not in pending:
-                    pending[destination] = backend.zeros((self.nx, self.ny), dtype=backend.float_dtype)
-                pending[destination] += window[:, :, layer]
-            if source >= radius:
-                yield pending.pop(source - radius)
-
-        for destination in range(max(0, self.n_slices - radius), self.n_slices):
-            yield pending.pop(destination)
 
     # ------------------------------------------------------------------
     # Public API
@@ -663,17 +552,18 @@ class Potential:
         """Compute the full 3-D potential array."""
         if self.array is not None:
             return
+
         backend = self._backend
         potential = backend.zeros(
             (self.nx, self.ny, self.n_slices), dtype=backend.float_dtype)
 
-        planes = self._iter_slices()
+        iterator = range(self.n_slices)
         if progress:
             logger.info("Generating potential for %d slices", self.n_slices)
-            planes = tqdm(planes, total=self.n_slices)
+            iterator = tqdm(iterator)
 
-        for slice_idx, plane in enumerate(planes):
-            potential[:, :, slice_idx] = plane
+        for slice_idx in iterator:
+            potential[:, :, slice_idx] = self._calculate_slice(slice_idx)
 
         self.array = potential
 
