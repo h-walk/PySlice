@@ -1033,9 +1033,9 @@ def Propagate(
         device:           Optional device used to construct a backend when one
                           cannot be inferred from ``probe`` or ``potential``.
         progress:         Show a tqdm progress bar over slices.
-        onthefly:         If True, compute potential slices one at a time
-                          (lower peak RAM).  If False, build the full 3-D
-                          potential first.
+        onthefly:         If True, stream potential slices and buffer only
+                          neighboring planes for multilayer potentials.
+                          If False, build the full 3-D potential first.
         store_all_slices: If True, return wavefunction at every slice
                           (shape: n_slices, nc·npt, nx, ny) instead of
                           only the final exit wave.
@@ -1065,37 +1065,38 @@ def Propagate(
         xi = (offsets[position_ids, 0, None] + pixels[None, :]) % len(potential.kxs)
         yi = (offsets[position_ids, 1, None] + pixels[None, :]) % len(potential.kys)
 
-    if not onthefly or potential.layers_per_atom > 1:
+    n_slices = len(potential.zs)
+    if not onthefly:
         potential.build()
+        planes = (potential.array[:, :, z] for z in range(n_slices))
+    elif getattr(potential, "layers_per_atom", 1) > 1:
+        planes = potential._iter_slices()
+    else:
+        planes = (potential._calculate_slice(z) for z in range(n_slices))
 
     if store_all_slices and stored_slice_indices is not None:
         stored_slice_indices = set(int(i) for i in stored_slice_indices)
         invalid_slices = [
             i for i in stored_slice_indices
-            if i < 0 or i >= len(potential.zs)
+            if i < 0 or i >= n_slices
         ]
         if invalid_slices:
             raise ValueError(
                 f"stored_slice_indices contains out-of-range slices "
                 f"{sorted(invalid_slices)}; valid range is "
-                f"[0, {len(potential.zs) - 1}]"
+                f"[0, {n_slices - 1}]"
             )
 
     slice_wavefunctions = [] if store_all_slices else None
-    iterator = range(len(potential.zs))
+    iterator = enumerate(planes)
     if progress:
         print("Propagating through slices")
-        iterator = tqdm(iterator)
+        iterator = tqdm(iterator, total=n_slices)
 
-    for z in iterator:
+    for z, potential_slice in iterator:
         # ------------------------------------------------------------------
         # Transmission function:  t(r) = exp(i σ V(r, z))
         # ------------------------------------------------------------------
-        if onthefly and potential.layers_per_atom == 1:
-            potential_slice = potential._calculate_slice(z)
-        else:
-            potential_slice = potential.array[:, :, z]
-
         if probe.cropping:
             # Windows depend on position but are shared across energy copies.
             pot_stack = potential_slice[xi[:, :, None], yi[:, None, :]]
@@ -1114,7 +1115,7 @@ def Propagate(
         # Fresnel propagation:  ψ(z+dz) = ℱ⁻¹[ P · ℱ[ψ'(z)] ]
         # (skipped for the last slice — we want the exit wave, not another step)
         # ------------------------------------------------------------------
-        if z < len(potential.zs) - 1:
+        if z < n_slices - 1:
             array = b.ifft2(P * b.fft2(array, axes=(-2, -1)), axes=(-2, -1))
 
     if store_all_slices:

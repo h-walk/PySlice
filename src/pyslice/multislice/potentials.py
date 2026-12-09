@@ -5,7 +5,7 @@ import logging
 from functools import lru_cache
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Iterator, Optional, Union
 
 import numpy as np
 from tqdm import tqdm
@@ -442,7 +442,7 @@ class Potential:
     # ------------------------------------------------------------------
 
     def _calculate_slice(self, slice_idx: int) -> any:
-        """Compute the projected potential for one slice."""
+        """Return a projected slice or an unassembled multilayer window."""
         backend = self._backend
         if self.array is not None:
             return self.array[:, :, slice_idx]
@@ -513,7 +513,7 @@ class Potential:
         real_space = backend.ifft2(reciprocal,axes=(-2,-1))             # V(r) = iFFT{ S(q) * f_e(q) }
         if self.layers_per_atom > 1:
             real_space = backend.ifft(real_space,axes=0) # we iFFT'd y,z with -2,-1, but not x.
-            real_space = backend.roll(real_space,-self.layers_per_atom//2,axis=2) # TODO DO I DON'T I NEED ROLL? see tests/01_potentials_projections.py, try with varying grid_from_trajectory's slice_thickness and Potential's layers_per_atom
+            real_space = backend.roll(real_space, self.layers_per_atom // 2, axis=2)
         real_space = backend.real(real_space)
 
         # Kirkland 2020 Eq. C.19 for V(x,y,z), track your constants (recall: _FE_TO_V 2πℏ²/m_e in V·Å²)
@@ -544,6 +544,42 @@ class Potential:
             stem += f"_layers_{self.layers_per_atom}"
         return self._cache_dir / f"{stem}.npy"
 
+    def _iter_slices(self) -> Iterator[Any]:
+        """Yield finished potential planes in propagation order.
+
+        Yields
+        ------
+        array_like
+            The projected potential for one destination slice.
+
+        Notes
+        -----
+        For a window with radius r, a destination is complete after its last
+        contributing source, r slices ahead. The buffer therefore grows with
+        the window width. Contributions past a surface accumulate in the
+        first or last plane, as in the assembled potential.
+        """
+        if self.array is not None or self.layers_per_atom == 1:
+            for slice_idx in range(self.n_slices):
+                yield self._calculate_slice(slice_idx)
+            return
+
+        backend = self._backend
+        radius = self.layers_per_atom // 2
+        pending = {}
+        for source in range(self.n_slices):
+            window = self._calculate_slice(source)
+            for layer in range(self.layers_per_atom):
+                destination = min(max(source + layer - radius, 0), self.n_slices - 1)
+                if destination not in pending:
+                    pending[destination] = backend.zeros((self.nx, self.ny), dtype=backend.float_dtype)
+                pending[destination] += window[:, :, layer]
+            if source >= radius:
+                yield pending.pop(source - radius)
+
+        for destination in range(max(0, self.n_slices - radius), self.n_slices):
+            yield pending.pop(destination)
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -556,28 +592,13 @@ class Potential:
         potential = backend.zeros(
             (self.nx, self.ny, self.n_slices), dtype=backend.float_dtype)
 
-        iterator = range(self.n_slices)
+        planes = self._iter_slices()
         if progress:
             logger.info("Generating potential for %d slices", self.n_slices)
-            iterator = tqdm(iterator)
+            planes = tqdm(planes, total=self.n_slices)
 
-        for slice_idx in iterator:
-            potential_slice = self._calculate_slice(slice_idx)
-            if self.layers_per_atom > 1:
-                # SANITY CHECK: non-unity layers_per_atom should return a x,y,z which should sum across z to be close to the result from layers_per_atom == 1
-                #potential[:, :, slice_idx] = backend.sum(potential_slice, axis=-1)
-                #potential[:, :, slice_idx] = potential_slice[:,:,self.layers_per_atom//2]
-                # WHAT WE ACTUALLY WANT: distribute slices as appropriate:
-                for i in range(self.layers_per_atom):
-                    di = -self.layers_per_atom//2 + i + 1   # layers_per_atom=5, ii ranges -2 to 2
-                    ii = slice_idx + di
-                    ii = max(0,ii)                          # slice_idx = 0, ii = -2, add this to layer 0.
-                    ii = min(ii,self.n_slices-1)            # slice_idx = last, ii = 2, add this to last layer (N-1)
-                    #if slice_idx<10:
-                    #    print("slice_idx",slice_idx,", potential layer",ii,"gets slice layer",i)
-                    potential[:, :, ii] += potential_slice[:,:,i]
-            else:
-                potential[:, :, slice_idx] = potential_slice
+        for slice_idx, plane in enumerate(planes):
+            potential[:, :, slice_idx] = plane
 
         self.array = potential
 

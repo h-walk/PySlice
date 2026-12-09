@@ -139,3 +139,54 @@ def test_multilayer_potential_is_invariant_under_periodic_z_images() -> None:
         volumes.append(potential.to_numpy())
 
     np.testing.assert_allclose(volumes[1], volumes[0], rtol=1e-12, atol=1e-10)
+
+
+def test_calculator_streams_multilayer_potential_with_zero_budget(
+    trajectory: Trajectory, tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A zero retention budget streams planes and preserves the exit wave."""
+    monkeypatch.setenv("PYSLICE_BACKEND", "numpy")
+    calculators = []
+    for budget in (2**20, 0):
+        calc = MultisliceCalculator(force_cpu=True)
+        calc.setup(
+            trajectory, aperture=12, voltage_eV=100e3, sampling=0.2,
+            slice_thickness=0.1, probe_positions=[(2.0, 2.0), (2.4, 2.4)],
+            loop_probes=1, save_path=tmp_path, cache_wavefunctions=False,
+            potential_cache_max_bytes=budget, layers_per_atom=11,
+        )
+        calculators.append(calc)
+    retained, streamed = calculators
+    reference = retained.run().array
+
+    def forbid_build(self: Potential, progress: bool = False) -> None:
+        """Fail if the streamed calculation materializes the full potential."""
+        pytest.fail("The zero-budget calculation must stream the potential.")
+
+    monkeypatch.setattr(Potential, "build", forbid_build)
+    np.testing.assert_allclose(streamed.run().array, reference, rtol=1e-12, atol=1e-12)
+
+
+def test_multilayer_iterator_limits_lookahead(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first destination plane is ready after only the local source windows."""
+    backend = NumpyBackend()
+    xy = np.arange(8) * 0.3
+    zs = np.arange(40) * 0.1
+    potential = Potential(
+        xy, xy, zs, [[0.8, 0.9, 0.05]], ["C"],
+        backend=backend, layers_per_atom=11,
+    )
+    source_indices = []
+    calculate = potential._calculate_slice
+
+    def record_source(source: int) -> np.ndarray:
+        """Record the axial window being evaluated."""
+        source_indices.append(source)
+        return calculate(source)
+
+    monkeypatch.setattr(potential, "_calculate_slice", record_source)
+    planes = potential._iter_slices()
+    assert next(planes).shape == (8, 8)
+    assert source_indices == list(range(6))
+    assert sum(1 for _ in planes) == len(zs) - 1
+    assert potential.array is None
