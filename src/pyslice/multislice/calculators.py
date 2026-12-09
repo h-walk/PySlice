@@ -205,7 +205,7 @@ class MultisliceCalculator:
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
         layers_per_atom: int = 1,
-        projection: Literal["windowed", "finite"] = "windowed",
+        projection: Literal["windowed", "finite"] = "finite",
         **kwargs,
     ):
         """
@@ -263,7 +263,7 @@ class MultisliceCalculator:
                 cropping is active.
             layers_per_atom: Axial potential window width in slices. Even widths
                 round up to the next odd width. Applies to the windowed method.
-            projection: Use "finite" to integrate the 3D Kirkland potential
+            projection: The default "finite" integrates the 3D Kirkland potential
                 over each slice with periodic images along z. This reference
                 method evaluates every atom for each slab. "windowed" uses
                 the existing projected potential or multilayer windows.

@@ -219,7 +219,10 @@ def _validate_projection(projection: Literal["windowed", "finite"], layers_per_a
     if projection not in ("windowed", "finite"):
         raise ValueError("projection must be 'windowed' or 'finite'.")
     if projection == "finite" and layers_per_atom != 1:
-        raise ValueError("Use layers_per_atom=1 with projection='finite' to integrate each slab directly.")
+        raise ValueError(
+            "Use layers_per_atom=1 for finite projection or "
+            "set projection='windowed' for multilayer windows."
+        )
 
 
 class Potential:
@@ -250,10 +253,11 @@ class Potential:
         Axial potential window width in slices. Even widths round up to the
         next odd width. Applies to the windowed method.
     projection : {"windowed", "finite"}, optional
-        The default windowed method retains the single-slice or multilayer
-        approximation selected by layers_per_atom. The finite method
-        integrates the Kirkland field over each uniform slab, with periodic
-        images along z. The slab faces are half a slice from each z center.
+        Finite projection is the default for Kirkland potentials. It integrates
+        each uniform slab with periodic images along z. The slab faces are half
+        a slice from each z center. The windowed method uses single-slice or
+        multilayer projection depending on layers_per_atom and is the default
+        for Gaussian potentials.
     """
 
     def __init__(
@@ -270,8 +274,10 @@ class Potential:
             chunk_size: int = 2000,
             device: Optional[str] = None,
             layers_per_atom: int = 1,
-            projection: Literal["windowed", "finite"] = "windowed",
+            projection: Optional[Literal["windowed", "finite"]] = None,
     ):
+        if projection is None:
+            projection = "finite" if kind == "kirkland" else "windowed"
         self.layers_per_atom = _normalize_layers_per_atom(layers_per_atom)
         _validate_projection(projection, self.layers_per_atom)
         if projection == "finite" and kind != "kirkland":

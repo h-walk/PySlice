@@ -21,7 +21,8 @@ def test_finite_slice_matches_quadrature(n_slices: int) -> None:
     z = 0.65 + np.arange(n_slices) * dz
     period = n_slices * dz
     position = np.array([0.31, 0.49, z[0] + 0.011])
-    potential = Potential(xy, xy, z, [position], ["C"], backend=backend, projection="finite")
+    potential = Potential(xy, xy, z, [position], ["C"], backend=backend)
+    assert potential.projection == "finite"
     observed = np.fft.fft2(potential._calculate_slice(0)) * (potential.dx * potential.dy / _FE_TO_V)
     a, b, c, d = load_kirkland(backend)[5].T
     images = position[2] + period * np.arange(-128, 129)
@@ -94,12 +95,12 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
         timestep=0.005,
     )
     calculators = []
-    for projection in ("windowed", "finite", "finite"):
+    for options in ({"projection": "windowed"}, {}, {"projection": "finite"}):
         calc = MultisliceCalculator(force_cpu=True)
         calc.setup(
             trajectory, aperture=0, voltage_eV=100e3, sampling=0.2,
             slice_thickness=0.2, save_path=tmp_path, cache_potentials=True,
-            potential_cache_max_bytes=0, projection=projection,
+            potential_cache_max_bytes=0, **options,
         )
         calculators.append(calc)
     projected, finite, reload = calculators

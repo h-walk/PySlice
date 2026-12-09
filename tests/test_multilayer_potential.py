@@ -23,7 +23,7 @@ def test_multilayer_exit_wave_is_continuous_across_slice_boundary() -> None:
         for z in (2.05 - displacement, 2.05 + displacement):
             potential = Potential(
                 xy, xy, zs, [[2.0, 2.0, z]], ["C"],
-                backend=backend, layers_per_atom=11,
+                backend=backend, layers_per_atom=11, projection="windowed",
             )
             waves.append(Propagate(probe, potential))
         changes.append(np.linalg.norm(waves[1] - waves[0]))
@@ -42,7 +42,7 @@ def test_multilayer_blend_preserves_projected_potential() -> None:
     for layers in (1, 11):
         potential = Potential(
             xy, xy, zs, positions, atom_types,
-            backend=backend, layers_per_atom=layers,
+            backend=backend, layers_per_atom=layers, projection="windowed",
         )
         potential.build()
         volumes.append(potential.to_numpy())
@@ -75,7 +75,7 @@ def test_wavefunction_cache_keys_use_effective_layer_count(
         calc.setup(
             trajectory, aperture=0, voltage_eV=100e3, sampling=0.2,
             slice_thickness=0.1, save_path=tmp_path, cache_potentials=True,
-            layers_per_atom=layers,
+            layers_per_atom=layers, projection="windowed",
         )
         calculators.append(calc)
     projected, even, odd = calculators
@@ -95,11 +95,11 @@ def test_direct_potential_cache_partitions_by_layer_count(tmp_path) -> None:
     positions = [[0.8, 0.9, 0.85]]
     for layers in (1, 3, 5):
         potential = Potential(
-            xy, xy, zs, positions, ["C"], layers_per_atom=layers,
+            xy, xy, zs, positions, ["C"], layers_per_atom=layers, projection="windowed",
             backend=backend, cache_dir=tmp_path, frame_idx=0,
         )
         reference = Potential(
-            xy, xy, zs, positions, ["C"], layers_per_atom=layers, backend=backend,
+            xy, xy, zs, positions, ["C"], layers_per_atom=layers, projection="windowed", backend=backend,
         )
         potential.build()
         reference.build()
@@ -113,7 +113,7 @@ def test_single_layer_cache_ignores_a_legacy_multilayer_file(tmp_path) -> None:
     np.save(tmp_path / "potential_0_0.npy", np.zeros((8, 8, 3)))
     potential = Potential(
         xy, xy, [0.0], [[0.8, 0.9, 0.0]], ["C"], backend=backend,
-        cache_dir=tmp_path, frame_idx=0,
+        cache_dir=tmp_path, frame_idx=0, projection="windowed",
     )
     potential.build()
     assert potential.to_numpy().shape == (8, 8, 1)
@@ -133,7 +133,7 @@ def test_multilayer_potential_is_invariant_under_periodic_z_images() -> None:
     for coordinates in (positions, translated):
         potential = Potential(
             xy, xy, zs, coordinates, ["C", "C", "Si"],
-            backend=backend, layers_per_atom=11,
+            backend=backend, layers_per_atom=11, projection="windowed",
         )
         potential.build()
         volumes.append(potential.to_numpy())
@@ -153,7 +153,7 @@ def test_calculator_streams_multilayer_potential_with_zero_budget(
             trajectory, aperture=12, voltage_eV=100e3, sampling=0.2,
             slice_thickness=0.1, probe_positions=[(2.0, 2.0), (2.4, 2.4)],
             loop_probes=1, save_path=tmp_path, cache_wavefunctions=False,
-            potential_cache_max_bytes=budget, layers_per_atom=11,
+            potential_cache_max_bytes=budget, layers_per_atom=11, projection="windowed",
         )
         calculators.append(calc)
     retained, streamed = calculators
@@ -174,7 +174,7 @@ def test_multilayer_iterator_limits_lookahead(monkeypatch: pytest.MonkeyPatch) -
     zs = np.arange(40) * 0.1
     potential = Potential(
         xy, xy, zs, [[0.8, 0.9, 0.05]], ["C"],
-        backend=backend, layers_per_atom=11,
+        backend=backend, layers_per_atom=11, projection="windowed",
     )
     source_indices = []
     calculate = potential._calculate_slice
