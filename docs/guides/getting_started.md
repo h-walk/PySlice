@@ -90,11 +90,15 @@ projected potential into one slice. To use the 3D Kirkland potential, set
 `projection="finite"` in `calculator.setup()`. This integrates the potential
 through each slice with periodic images along the beam direction.
 
-For a faster finite projection, set a maximum number of slices per atom, for
-example `layers_per_atom=11`. A count of two or more selects finite projection
-automatically, and a count of one selects infinite projection. The finite window
-follows each atom and smoothly tapers contributions at its edges. Increase the
-count to check convergence, or use `projection="finite"` alone for all slices.
+Finite projection chooses a window for each element automatically.
+`tail_tolerance=0.01` (the default) bounds the discarded fraction of each
+atom's potential after summing over the transverse grid. The window follows
+each atom and smoothly tapers its contribution at the edges. Use
+`tail_tolerance=None` with finite projection to integrate every slice.
+
+You can override the automatic window with `layers_per_atom=11`, for example.
+A count of two or more selects finite projection automatically, and a count
+of one selects infinite projection.
 
 ## Units, and the two that bite
 

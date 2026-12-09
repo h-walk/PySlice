@@ -21,7 +21,10 @@ def test_finite_slice_matches_quadrature(n_slices: int) -> None:
     z = 0.65 + np.arange(n_slices) * dz
     period = n_slices * dz
     position = np.array([0.31, 0.49, z[0] + 0.011])
-    potential = Potential(xy, xy, z, [position], ["C"], backend=backend, projection="finite")
+    potential = Potential(
+        xy, xy, z, [position], ["C"], backend=backend,
+        projection="finite", tail_tolerance=None,
+    )
     observed = np.fft.fft2(potential._calculate_slice(0)) * (potential.dx * potential.dy / _FE_TO_V)
     a, b, c, d = load_kirkland(backend)[5].T
     images = position[2] + period * np.arange(-128, 129)
@@ -53,7 +56,10 @@ def test_finite_slabs_sum_to_full_projection(n_slices: int) -> None:
     positions = [[0.7, 1.3, 0.025], [2.1, 0.6, 1.33]]
     potentials = (
         Potential(xy, xy, z, positions, ["C", "Si"], backend=backend),
-        Potential(xy, xy, z, positions, ["C", "Si"], backend=backend, projection="finite"),
+        Potential(
+            xy, xy, z, positions, ["C", "Si"], backend=backend,
+            projection="finite", tail_tolerance=None,
+        ),
     )
     assert potentials[0].projection == "infinite"
     for potential in potentials:
@@ -117,7 +123,8 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
     assert not np.allclose(projected_waves, finite_waves)
     assert not np.allclose(finite_waves[:, 0], finite_waves[:, 1])
     np.testing.assert_array_equal(reload.run().array, finite_waves)
-    assert list(finite.output_dir.glob("potential_*_finite.npy"))
+    assert finite.tail_tolerance == 0.01
+    assert list(finite.output_dir.glob("potential_*_finite_tail_0.01.npy"))
 
 
 @pytest.mark.parametrize("layers", [3, 4])
@@ -163,7 +170,7 @@ def test_layer_limit_covers_entire_grid_without_taper() -> None:
     """A limit covering the whole grid recovers unrestricted finite projection."""
     grid = np.arange(5) * 0.2
     backend = NumpyBackend()
-    options = dict(backend=backend, projection="finite")
+    options = dict(backend=backend, projection="finite", tail_tolerance=None)
     position = [[0.4, 0.6, 0.43]]
     full = Potential(grid, grid, grid, position, ["C"], **options)
     capped = Potential(grid, grid, grid, position, ["C"], layers_per_atom=len(grid), **options)
@@ -197,13 +204,41 @@ def test_layer_limit_selects_projection_and_partitions_calculator_cache(
 
     infinite = setup()
     one_layer = setup(layers_per_atom=1)
-    full = setup(projection="finite")
+    full = setup(projection="finite", tail_tolerance=None)
+    automatic = setup(projection="finite")
+    tighter = setup(projection="finite", tail_tolerance=0.001)
     capped = setup(layers_per_atom=3)
     assert one_layer.projection == infinite.projection == "infinite"
     assert one_layer.cache_key == infinite.cache_key
     assert capped.projection == "finite"
-    assert len({full.cache_key, capped.cache_key, infinite.cache_key}) == 3
-    assert capped.cache_key == setup(projection="finite", layers_per_atom=3).cache_key
+    assert len({calc.cache_key for calc in (full, automatic, tighter, capped, infinite)}) == 5
+    assert capped.cache_key == setup(
+        projection="finite", layers_per_atom=3, tail_tolerance=0.001,
+    ).cache_key
     assert not np.allclose(capped.run().array, full.run().array)
     assert list(capped.output_dir.glob("potential_*_finite_layers_3.npy"))
     assert list(full.output_dir.glob("potential_*_finite.npy"))
+
+
+@pytest.mark.parametrize("symbol", ["B", "N"])
+@pytest.mark.parametrize("tolerance", [0.01, 0.001])
+def test_automatic_finite_cutoff_bounds_discarded_potential(symbol: str, tolerance: float) -> None:
+    """Bound the total tapered tail throughout a slice and at the periodic seam."""
+    xy = np.arange(6) * 0.2
+    z = np.arange(100) * 0.1
+    backend = NumpyBackend()
+    for depth in (0.0, 0.025, 0.05, 5.072, 9.98):
+        position = [[0.45, 0.53, depth]]
+        full = Potential(
+            xy, xy, z, position, [symbol], backend=backend,
+            projection="finite", tail_tolerance=None,
+        )
+        limited = Potential(
+            xy, xy, z, position, [symbol], backend=backend,
+            projection="finite", tail_tolerance=tolerance,
+        )
+        full.build()
+        limited.build()
+        discarded = (full.array.sum() - limited.array.sum()) / full.array.sum()
+        assert 0 < discarded <= tolerance
+        assert np.count_nonzero(np.any(limited.array, axis=(0, 1))) < len(z)

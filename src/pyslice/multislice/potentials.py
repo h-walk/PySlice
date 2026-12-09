@@ -13,7 +13,7 @@ import importlib.resources as resources
 
 from pyslice.backend import Backend, make_backend, to_cpu, to_numpy
 
-from .finite_projection import _KirklandSlabProjector
+from .finite_projection import DEFAULT_TAIL_TOLERANCE, _KirklandSlabProjector
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +191,9 @@ _FE_TO_V = 47.87764737
 def _resolve_projection(
     projection: Literal["infinite", "finite"] | None,
     layers_per_atom: int | None,
-) -> tuple[Literal["infinite", "finite"], int | None]:
-    """Resolve a projection mode and the effective per-atom layer limit.
+    tail_tolerance: float | None,
+) -> tuple[Literal["infinite", "finite"], int | None, float | None]:
+    """Resolve a projection mode and its manual or automatic cutoff.
 
     Parameters
     ----------
@@ -200,12 +201,15 @@ def _resolve_projection(
         Explicit projection mode, or None to infer it from the layer count.
     layers_per_atom : int or None
         One for infinite projection, or a maximum of two or more for finite
-        projection. None leaves finite projection unrestricted.
+        projection.
+    tail_tolerance : float or None
+        For automatic finite projection, the maximum discarded fraction of
+        the transversely integrated potential.
 
     Returns
     -------
     tuple
-        The resolved projection mode and its effective layer limit.
+        The projection mode, manual layer limit, and automatic tolerance.
     """
     if layers_per_atom is not None:
         if (isinstance(layers_per_atom, (bool, np.bool_))
@@ -214,16 +218,24 @@ def _resolve_projection(
             raise ValueError("layers_per_atom must be a positive integer or None.")
         layers_per_atom = int(layers_per_atom)
 
+    if tail_tolerance is not None:
+        if (not isinstance(tail_tolerance, (int, float, np.integer, np.floating))
+                or not 0 < tail_tolerance < 1):
+            raise ValueError("tail_tolerance must be a fraction between zero and one, or None.")
+        tail_tolerance = float(tail_tolerance)
+
     if projection is None:
         projection = "infinite" if layers_per_atom in (None, 1) else "finite"
     if projection == "infinite":
         if layers_per_atom not in (None, 1):
             raise ValueError("Use projection='finite' with layers_per_atom greater than one.")
-        return projection, 1
+        return projection, 1, None
     if projection == "finite":
         if layers_per_atom == 1:
             raise ValueError("For one layer per atom, use projection='infinite'.")
-        return projection, layers_per_atom
+        if layers_per_atom is not None:
+            tail_tolerance = None
+        return projection, layers_per_atom, tail_tolerance
     raise ValueError("projection must be 'infinite', 'finite', or None.")
 
 
@@ -260,7 +272,11 @@ class Potential:
         One selects infinite projection. Larger counts select finite projection
         unless a projection is explicitly given. For finite projection, this
         caps the number of slices contributing per atom with a smooth taper
-        at the edges. None or a count covering the grid integrates all slices.
+        at the edges. A count covering the grid integrates all slices.
+    tail_tolerance : float or None, optional
+        For finite projection without a manual layer limit, bound the
+        discarded fraction of each atom's transversely integrated potential
+        (default 0.01). Use None to integrate all slices.
     """
 
     def __init__(
@@ -278,8 +294,11 @@ class Potential:
             device: Optional[str] = None,
             projection: Literal["infinite", "finite"] | None = None,
             layers_per_atom: int | None = None,
+            tail_tolerance: float | None = DEFAULT_TAIL_TOLERANCE,
     ):
-        projection, self.layers_per_atom = _resolve_projection(projection, layers_per_atom)
+        projection, self.layers_per_atom, self.tail_tolerance = _resolve_projection(
+            projection, layers_per_atom, tail_tolerance,
+        )
         if projection == "finite" and kind != "kirkland":
             raise ValueError("Use kind='kirkland' with projection='finite'.")
 
@@ -374,7 +393,7 @@ class Potential:
             self._finite_projector = _KirklandSlabProjector(
                 backend, self.kxs, self.kys, self.dz, self.slice_period,
                 atom_z_np, _read_kirkland_table(kirkland_file), chunk_size,
-                layers_per_atom=self.layers_per_atom,
+                layers_per_atom=self.layers_per_atom, tail_tolerance=self.tail_tolerance,
             )
         else:
             qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
@@ -428,7 +447,7 @@ class Potential:
                  'slice_spacing', 'n_slices', 'slice_period', '_slice_coords_np',
                  'kxs', 'kys', '_cache_dir', '_atom_types', '_atom_z_np',
                  '_unique_types', '_form_factors', '_chunk_size',
-                 'projection', 'layers_per_atom', '_finite_projector')
+                 'projection', 'layers_per_atom', 'tail_tolerance', '_finite_projector')
         return {name: getattr(self, name) for name in names}
 
     @classmethod
@@ -575,6 +594,8 @@ class Potential:
             stem += "_finite"
             if self.layers_per_atom is not None:
                 stem += f"_layers_{self.layers_per_atom}"
+            elif self.tail_tolerance is not None:
+                stem += f"_tail_{self.tail_tolerance}"
         return self._cache_dir / f"{stem}.npy"
 
     # ------------------------------------------------------------------
