@@ -188,6 +188,22 @@ def grid_from_trajectory(trajectory, sampling: float = 0.1,
 _FE_TO_V = 47.87764737
 
 
+def _normalize_layers_per_atom(layers_per_atom: int) -> int:
+    """Return the positive odd width of the axial potential window.
+
+    Parameters
+    ----------
+    layers_per_atom : int
+        Requested width. An even width rounds up to center the window on
+        a slice plane.
+    """
+    if (isinstance(layers_per_atom, (bool, np.bool_))
+            or not isinstance(layers_per_atom, (int, np.integer))
+            or layers_per_atom < 1):
+        raise ValueError("layers_per_atom must be a positive integer; use 1 for projected potentials.")
+    return 2 * (int(layers_per_atom) // 2) + 1
+
+
 class Potential:
     """
     Projected electrostatic potential computed via the Kirkland parameterisation.
@@ -212,6 +228,9 @@ class Potential:
         Frame index used to disambiguate cache filenames.
     chunk_size:
         Maximum number of atoms processed per structure-factor batch.
+    layers_per_atom : int, optional
+        Axial potential window width in slices. Even widths round up to the
+        next odd width. Use 1 for the single-slice projected potential.
     """
 
     def __init__(
@@ -227,7 +246,7 @@ class Potential:
             frame_idx: Optional[int] = None,
             chunk_size: int = 2000,
             device: Optional[str] = None,
-            layers_per_atom = 1,
+            layers_per_atom: int = 1,
     ):
         self._backend = make_backend(device) if backend is None else backend
         backend = self._backend
@@ -281,11 +300,10 @@ class Potential:
         self.kys = backend.fftfreq(self.ny, d=self.dy)
         qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
 
-        self.layers_per_atom = (layers_per_atom//2)*2+1 # ensure odd: 1-->1, 2-->3, 3-->3, 4-->5, 5-->5 and so on
+        self.layers_per_atom = _normalize_layers_per_atom(layers_per_atom)
         self.kzs = None
         if self.layers_per_atom > 1:
             self.kzs = backend.fftfreq(self.layers_per_atom, d=self.dz)
-            #print(self.kzs)
             qsq = qsq[:,:,None] + self.kzs[None,None,:] ** 2
 
         self._cache_dir = cache_dir
@@ -429,14 +447,15 @@ class Potential:
         if self.array is not None:
             return self.array[:, :, slice_idx]
 
-        # Check cache
+        output_shape = (self.nx, self.ny)
+        if self.layers_per_atom > 1:
+            output_shape += (self.layers_per_atom,)
+
         cache_file = self._cache_path(slice_idx)
         if cache_file is not None and cache_file.exists():
-            return backend.asarray(np.load(cache_file))
-
-        output_shape = [self.nx, self.ny]
-        if self.layers_per_atom > 1:
-            output_shape.append(self.layers_per_atom)
+            cached = np.load(cache_file)
+            if cached.shape == output_shape:
+                return backend.asarray(cached)
 
         reciprocal = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
@@ -519,8 +538,10 @@ class Potential:
     def _cache_path(self, slice_idx: int) -> Optional[Path]:
         if self._cache_dir is None:
             return None
-        return (self._cache_dir /
-                f"potential_{self._frame_idx}_{slice_idx}.npy")
+        stem = f"potential_{self._frame_idx}_{slice_idx}"
+        if self.layers_per_atom > 1:
+            stem += f"_layers_{self.layers_per_atom}"
+        return self._cache_dir / f"{stem}.npy"
 
     # ------------------------------------------------------------------
     # Public API

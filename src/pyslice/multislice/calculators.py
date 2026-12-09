@@ -6,7 +6,7 @@ from tqdm import tqdm
 import time, os
 import hashlib
 
-from .potentials import grid_from_trajectory, Potential
+from .potentials import grid_from_trajectory, Potential, _normalize_layers_per_atom
 from .multislice import Probe, PrismProbe, Propagate, create_batched_probes, _propagation_operators
 from .trajectory import Trajectory
 from ..postprocessing.wf_data import WFData
@@ -124,6 +124,7 @@ class MultisliceCalculator:
         """Return output-affecting settings included in cache identity."""
         return {
             "slice_axis": int(self.slice_axis),
+            "layers_per_atom": self.layers_per_atom,
             "dx": float(self.dx),
             "dy": float(self.dy),
             "max_kx": float(self.max_kx),
@@ -201,7 +202,7 @@ class MultisliceCalculator:
         ADF=False,
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
-        layers_per_atom = 1,
+        layers_per_atom: int = 1,
         **kwargs,
     ):
         """
@@ -257,6 +258,8 @@ class MultisliceCalculator:
                 In ADF mode, :meth:`run` returns ``(WFData, HAADFData)``.
             skip_vacuum: Skip probe positions far from atoms when probe
                 cropping is active.
+            layers_per_atom: Axial potential window width in slices. Even widths
+                round up to the next odd width. Use 1 for a projected potential.
 
         Returns:
             None. The configured simulation state is stored on the calculator.
@@ -342,7 +345,7 @@ class MultisliceCalculator:
         self.kth = kth                 # int: Δk=1/L, nk = nx. huge systems waste RAM with ultra-fine Δk. this sparsifies the exitwaves via ::kth
         self.ADF = ADF                 # bool or (inner,outer): allows on-the-fly calculation of the ADF signal
         self.skip_vacuum = skip_vacuum # bool: if True, we skip propagation of probes in locations where there are no atoms
-        self.layers_per_atom = layers_per_atom # >1 allows atoms' potential intensity to be distributed across layers
+        self.layers_per_atom = _normalize_layers_per_atom(layers_per_atom)
 
         # Set up spatial grids
         xs, ys, zs, lx, ly, lz = grid_from_trajectory(trajectory, sampling=sampling, slice_thickness=slice_thickness)
