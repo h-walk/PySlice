@@ -32,7 +32,7 @@ if "generate" in steps or "propagate" in steps:
     potential_1.plot(view="3d")
     ary_1=potential_1.array  # ".array" converts torch tensor to CPU numpy array automatically if required
     xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0.1)
-    potential_N = Potential(xs, ys, zs, positions, atom_types, kind="kirkland")
+    potential_N = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", projection="finite")
     potential_N.build()
     potential_N.plot(view="3d")
     ary_N=potential_N.array
@@ -67,7 +67,7 @@ if "HAADF" in steps:
     #haadf_1.plot()
 
     calculator_N=MultisliceCalculator()
-    calculator_N.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=.1,probe_xs=probe_xs,probe_ys=probe_ys,loop_probes=10)
+    calculator_N.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=.1,probe_xs=probe_xs,probe_ys=probe_ys,loop_probes=10,projection="finite")
     exitwaves_N = calculator_N.run()
     haadf_N=HAADFData(exitwaves_N)
     ary_N=haadf_N.calculateADF(preview=False) # use preview=True to view the collection angles of the ADF detector in reciprocal space

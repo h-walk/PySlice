@@ -225,11 +225,10 @@ class Potential:
     chunk_size:
         Maximum number of atoms processed per structure-factor batch.
     projection : {"infinite", "finite"}, optional
-        Finite projection is the default for Kirkland potentials. It integrates
-        each uniform slab with periodic images along z. The slab faces are half
-        a slice from each z center. Infinite projection puts each atom's full
-        projected potential into one slice and is the default for Gaussian
-        potentials.
+        The default infinite projection puts each atom's full projected
+        potential into one slice. Finite projection integrates the 3D Kirkland
+        potential through each uniform slab with periodic images along z.
+        The slab faces are half a slice from each z center.
     """
 
     def __init__(
@@ -245,10 +244,8 @@ class Potential:
             frame_idx: Optional[int] = None,
             chunk_size: int = 2000,
             device: Optional[str] = None,
-            projection: Optional[Literal["infinite", "finite"]] = None,
+            projection: Literal["infinite", "finite"] = "infinite",
     ):
-        if projection is None:
-            projection = "finite" if kind == "kirkland" else "infinite"
         _validate_projection(projection)
         if projection == "finite" and kind != "kirkland":
             raise ValueError("Use kind='kirkland' with projection='finite'.")

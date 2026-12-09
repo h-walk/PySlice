@@ -203,7 +203,7 @@ class MultisliceCalculator:
         ADF=False,
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
-        projection: Literal["infinite", "finite"] = "finite",
+        projection: Literal["infinite", "finite"] = "infinite",
         **kwargs,
     ):
         """
@@ -259,10 +259,10 @@ class MultisliceCalculator:
                 In ADF mode, :meth:`run` returns ``(WFData, HAADFData)``.
             skip_vacuum: Skip probe positions far from atoms when probe
                 cropping is active.
-            projection: The default "finite" integrates the 3D Kirkland potential
-                over each slice with periodic images along z. This reference
-                method evaluates every atom for each slab. "infinite" assigns
-                each atom's full projected potential to a single slice.
+            projection: The default "infinite" assigns each atom's full
+                projected potential to one slice. Use "finite" to integrate
+                the 3D Kirkland potential through each slice with periodic
+                images along z. This method evaluates every atom for each slab.
 
         Returns:
             None. The configured simulation state is stored on the calculator.

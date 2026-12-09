@@ -21,8 +21,7 @@ def test_finite_slice_matches_quadrature(n_slices: int) -> None:
     z = 0.65 + np.arange(n_slices) * dz
     period = n_slices * dz
     position = np.array([0.31, 0.49, z[0] + 0.011])
-    potential = Potential(xy, xy, z, [position], ["C"], backend=backend)
-    assert potential.projection == "finite"
+    potential = Potential(xy, xy, z, [position], ["C"], backend=backend, projection="finite")
     observed = np.fft.fft2(potential._calculate_slice(0)) * (potential.dx * potential.dy / _FE_TO_V)
     a, b, c, d = load_kirkland(backend)[5].T
     images = position[2] + period * np.arange(-128, 129)
@@ -52,10 +51,11 @@ def test_finite_slabs_sum_to_full_projection(n_slices: int) -> None:
     xy = np.arange(20) * 0.2
     z = np.arange(n_slices) * 0.2
     positions = [[0.7, 1.3, 0.025], [2.1, 0.6, 1.33]]
-    potentials = [
-        Potential(xy, xy, z, positions, ["C", "Si"], backend=backend, projection=projection)
-        for projection in ("infinite", "finite")
-    ]
+    potentials = (
+        Potential(xy, xy, z, positions, ["C", "Si"], backend=backend),
+        Potential(xy, xy, z, positions, ["C", "Si"], backend=backend, projection="finite"),
+    )
+    assert potentials[0].projection == "infinite"
     for potential in potentials:
         potential.build()
     projected, finite = (potential.to_numpy().sum(axis=2) for potential in potentials)
@@ -95,7 +95,7 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
         timestep=0.005,
     )
     calculators = []
-    for options in ({"projection": "infinite"}, {}, {"projection": "finite"}):
+    for options in ({}, {"projection": "finite"}, {"projection": "finite"}):
         calc = MultisliceCalculator(force_cpu=True)
         calc.setup(
             trajectory, aperture=0, voltage_eV=100e3, sampling=0.2,
@@ -104,6 +104,7 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
         )
         calculators.append(calc)
     projected, finite, reload = calculators
+    assert projected.projection == "infinite"
     assert projected.cache_key != finite.cache_key == reload.cache_key
 
     def forbid_full_volume(self: Potential, progress: bool = False) -> None:
