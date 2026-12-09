@@ -66,6 +66,7 @@ class _KirklandSlabProjector:
         atomic_numbers: np.ndarray,
         parameters: np.ndarray,
         chunk_size: int,
+        layers_per_atom: int | None = None,
     ) -> None:
         """Precompute coefficients and atom groups for the fixed simulation grid.
 
@@ -83,6 +84,9 @@ class _KirklandSlabProjector:
             Kirkland coefficients with shape (element, term, coefficient).
         chunk_size : int
             Upper bound on the atom batch size.
+        layers_per_atom : int or None
+            Maximum number of destination slices per atom, or None for the
+            full periodic projection.
         """
         if chunk_size < 1:
             raise ValueError("Use a positive chunk_size for finite Kirkland projection.")
@@ -91,6 +95,11 @@ class _KirklandSlabProjector:
         self._kys = kys
         self._half_width = spacing / 2
         self._period = period
+        self._layer_radius = None
+        if layers_per_atom is not None and layers_per_atom < round(period / spacing):
+            # Keep tied slices at the window edge out despite roundoff in
+            # wrapped distances. The taper still reaches zero continuously.
+            self._layer_radius = layers_per_atom * self._half_width - 4 * np.spacing(period)
         self._shape = (len(kxs), len(kys))
         # A batch temporarily holds several arrays of shape (atom, kx, ky).
         self._chunk_size = min(chunk_size, max(1, 2**18 // (self._shape[0] * self._shape[1])))
@@ -130,9 +139,23 @@ class _KirklandSlabProjector:
         reciprocal = backend.zeros(self._shape, dtype=backend.complex_dtype)
         half_width, period = self._half_width, self._period
         for indices, rates, amplitudes, gaussians, widths in self._elements.values():
+            distances = np.abs((center - positions[indices, 2] + period / 2) % period - period / 2)
+            weights = None
+            if self._layer_radius is not None:
+                # Center the window on each atom. Fade over the final half
+                # slice spacing and discard atoms at zero weight before
+                # computing their integrated form factors on the FFT grid.
+                edge_fraction = (self._layer_radius - distances) / half_width
+                included = edge_fraction > 0
+                indices = indices[included]
+                distances = distances[included]
+                fraction = np.minimum(edge_fraction[included], 1)
+                weights = fraction**2 * (3 - 2 * fraction)
+
             for start in range(0, len(indices), self._chunk_size):
-                atoms = positions[indices[start:start + self._chunk_size]]
-                distance = np.abs((center - atoms[:, 2] + period / 2) % period - period / 2)
+                batch = slice(start, start + self._chunk_size)
+                atoms = positions[indices[batch]]
+                distance = distances[batch]
                 lower = np.maximum(distance - half_width, 0)
                 upper = distance + half_width
                 width = backend.asarray(upper - lower)[:, None, None]
@@ -157,5 +180,7 @@ class _KirklandSlabProjector:
 
                 phase_x = backend.exp(-2j * np.pi * backend.asarray(atoms[:, 0, None]) * self._kxs)
                 phase_y = backend.exp(-2j * np.pi * backend.asarray(atoms[:, 1, None]) * self._kys)
+                if weights is not None:
+                    phase_x = phase_x * backend.asarray(weights[batch])[:, None]
                 reciprocal += backend.sum(form_factor * phase_x[:, :, None] * phase_y[:, None, :], axis=0)
         return reciprocal

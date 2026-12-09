@@ -118,3 +118,92 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
     assert not np.allclose(finite_waves[:, 0], finite_waves[:, 1])
     np.testing.assert_array_equal(reload.run().array, finite_waves)
     assert list(finite.output_dir.glob("potential_*_finite.npy"))
+
+
+@pytest.mark.parametrize("layers", [3, 4])
+def test_layer_limit_counts_nearby_periodic_slices(layers: int) -> None:
+    """Limit contributions to the requested count, including across the cell seam."""
+    grid = np.arange(12) * 0.1
+    backend = NumpyBackend()
+    for depth in (0.0, 0.05, 0.07, 0.15, 1.18):
+        potential = Potential(
+            grid, grid, grid, [[0.6, 0.6, depth]], ["C"],
+            backend=backend, layers_per_atom=layers,
+        )
+        assert potential.projection == "finite"
+        potential.build()
+        active = np.count_nonzero(np.any(potential.array, axis=(0, 1)))
+        assert layers - 1 <= active <= layers
+
+    assert np.any(potential.array[:, :, 0])
+    assert np.any(potential.array[:, :, -1])
+
+
+def test_layer_limit_fades_a_slice_to_zero_at_its_edge() -> None:
+    """An atom moving out of range produces a vanishing change in that slice."""
+    grid = np.arange(12) * 0.2
+    backend = NumpyBackend()
+    center_index = 3
+    edge = grid[center_index] + 0.3
+    changes = []
+    for step in (1e-3, 1e-5):
+        before, after = [
+            Potential(
+                grid, grid, grid, [[0.6, 0.6, edge + offset]], ["C"],
+                backend=backend, projection="finite", layers_per_atom=3,
+            )._calculate_slice(center_index)
+            for offset in (-step, step)
+        ]
+        assert np.count_nonzero(after) == 0
+        changes.append(np.linalg.norm(before))
+    assert 0 < changes[1] < changes[0] / 1000
+
+
+def test_layer_limit_covers_entire_grid_without_taper() -> None:
+    """A limit covering the whole grid recovers unrestricted finite projection."""
+    grid = np.arange(5) * 0.2
+    backend = NumpyBackend()
+    options = dict(backend=backend, projection="finite")
+    position = [[0.4, 0.6, 0.43]]
+    full = Potential(grid, grid, grid, position, ["C"], **options)
+    capped = Potential(grid, grid, grid, position, ["C"], layers_per_atom=len(grid), **options)
+    full.build()
+    capped.build()
+    np.testing.assert_array_equal(capped.array, full.array)
+
+
+def test_layer_limit_selects_projection_and_partitions_calculator_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One layer aliases the default and capped finite runs get separate caches."""
+    monkeypatch.setenv("PYSLICE_BACKEND", "numpy")
+    positions = np.array([[[1.0, 1.5, 0.43]], [[1.0, 1.5, 0.46]]])
+    trajectory = Trajectory(
+        atom_types=np.array(["C"]),
+        positions=positions,
+        velocities=np.zeros_like(positions),
+        box_matrix=np.diag([3.2, 3.2, 1.6]),
+        timestep=0.005,
+    )
+
+    def setup(**options) -> MultisliceCalculator:
+        """Configure one calculation on the shared cache root."""
+        calc = MultisliceCalculator(force_cpu=True)
+        calc.setup(
+            trajectory, sampling=0.2, slice_thickness=0.2, save_path=tmp_path,
+            cache_potentials=True, potential_cache_max_bytes=0, **options,
+        )
+        return calc
+
+    infinite = setup()
+    one_layer = setup(layers_per_atom=1)
+    full = setup(projection="finite")
+    capped = setup(layers_per_atom=3)
+    assert one_layer.projection == infinite.projection == "infinite"
+    assert one_layer.cache_key == infinite.cache_key
+    assert capped.projection == "finite"
+    assert len({full.cache_key, capped.cache_key, infinite.cache_key}) == 3
+    assert capped.cache_key == setup(projection="finite", layers_per_atom=3).cache_key
+    assert not np.allclose(capped.run().array, full.run().array)
+    assert list(capped.output_dir.glob("potential_*_finite_layers_3.npy"))
+    assert list(full.output_dir.glob("potential_*_finite.npy"))

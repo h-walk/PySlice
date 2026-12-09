@@ -188,16 +188,43 @@ def grid_from_trajectory(trajectory, sampling: float = 0.1,
 _FE_TO_V = 47.87764737
 
 
-def _validate_projection(projection: Literal["infinite", "finite"]) -> None:
-    """Validate the axial projection mode.
+def _resolve_projection(
+    projection: Literal["infinite", "finite"] | None,
+    layers_per_atom: int | None,
+) -> tuple[Literal["infinite", "finite"], int | None]:
+    """Resolve a projection mode and the effective per-atom layer limit.
 
     Parameters
     ----------
-    projection : {"infinite", "finite"}
-        Axial integration method.
+    projection : {"infinite", "finite"} or None
+        Explicit projection mode, or None to infer it from the layer count.
+    layers_per_atom : int or None
+        One for infinite projection, or a maximum of two or more for finite
+        projection. None leaves finite projection unrestricted.
+
+    Returns
+    -------
+    tuple
+        The resolved projection mode and its effective layer limit.
     """
-    if projection not in ("infinite", "finite"):
-        raise ValueError("projection must be 'infinite' or 'finite'.")
+    if layers_per_atom is not None:
+        if (isinstance(layers_per_atom, (bool, np.bool_))
+                or not isinstance(layers_per_atom, (int, np.integer))
+                or layers_per_atom < 1):
+            raise ValueError("layers_per_atom must be a positive integer or None.")
+        layers_per_atom = int(layers_per_atom)
+
+    if projection is None:
+        projection = "infinite" if layers_per_atom in (None, 1) else "finite"
+    if projection == "infinite":
+        if layers_per_atom not in (None, 1):
+            raise ValueError("Use projection='finite' with layers_per_atom greater than one.")
+        return projection, 1
+    if projection == "finite":
+        if layers_per_atom == 1:
+            raise ValueError("For one layer per atom, use projection='infinite'.")
+        return projection, layers_per_atom
+    raise ValueError("projection must be 'infinite', 'finite', or None.")
 
 
 class Potential:
@@ -229,6 +256,11 @@ class Potential:
         potential into one slice. Finite projection integrates the 3D Kirkland
         potential through each uniform slab with periodic images along z.
         The slab faces are half a slice from each z center.
+    layers_per_atom : int or None, optional
+        One selects infinite projection. Larger counts select finite projection
+        unless a projection is explicitly given. For finite projection, this
+        caps the number of slices contributing per atom with a smooth taper
+        at the edges. None or a count covering the grid integrates all slices.
     """
 
     def __init__(
@@ -244,9 +276,10 @@ class Potential:
             frame_idx: Optional[int] = None,
             chunk_size: int = 2000,
             device: Optional[str] = None,
-            projection: Literal["infinite", "finite"] = "infinite",
+            projection: Literal["infinite", "finite"] | None = None,
+            layers_per_atom: int | None = None,
     ):
-        _validate_projection(projection)
+        projection, self.layers_per_atom = _resolve_projection(projection, layers_per_atom)
         if projection == "finite" and kind != "kirkland":
             raise ValueError("Use kind='kirkland' with projection='finite'.")
 
@@ -341,6 +374,7 @@ class Potential:
             self._finite_projector = _KirklandSlabProjector(
                 backend, self.kxs, self.kys, self.dz, self.slice_period,
                 atom_z_np, _read_kirkland_table(kirkland_file), chunk_size,
+                layers_per_atom=self.layers_per_atom,
             )
         else:
             qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
@@ -394,7 +428,7 @@ class Potential:
                  'slice_spacing', 'n_slices', 'slice_period', '_slice_coords_np',
                  'kxs', 'kys', '_cache_dir', '_atom_types', '_atom_z_np',
                  '_unique_types', '_form_factors', '_chunk_size',
-                 'projection', '_finite_projector')
+                 'projection', 'layers_per_atom', '_finite_projector')
         return {name: getattr(self, name) for name in names}
 
     @classmethod
@@ -539,6 +573,8 @@ class Potential:
         stem = f"potential_{self._frame_idx}_{slice_idx}"
         if self.projection == "finite":
             stem += "_finite"
+            if self.layers_per_atom is not None:
+                stem += f"_layers_{self.layers_per_atom}"
         return self._cache_dir / f"{stem}.npy"
 
     # ------------------------------------------------------------------

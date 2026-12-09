@@ -6,7 +6,7 @@ from tqdm import tqdm
 import time, os
 import hashlib
 
-from .potentials import Potential, _validate_projection, grid_from_trajectory
+from .potentials import Potential, _resolve_projection, grid_from_trajectory
 from .multislice import Probe, PrismProbe, Propagate, create_batched_probes, _propagation_operators
 from .trajectory import Trajectory
 from ..postprocessing.wf_data import WFData
@@ -126,6 +126,7 @@ class MultisliceCalculator:
         return {
             "slice_axis": int(self.slice_axis),
             "projection": self.projection,
+            "layers_per_atom": self.layers_per_atom,
             "dx": float(self.dx),
             "dy": float(self.dy),
             "max_kx": float(self.max_kx),
@@ -203,7 +204,8 @@ class MultisliceCalculator:
         ADF=False,
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
-        projection: Literal["infinite", "finite"] = "infinite",
+        projection: Literal["infinite", "finite"] | None = None,
+        layers_per_atom: int | None = None,
         **kwargs,
     ):
         """
@@ -262,7 +264,12 @@ class MultisliceCalculator:
             projection: The default "infinite" assigns each atom's full
                 projected potential to one slice. Use "finite" to integrate
                 the 3D Kirkland potential through each slice with periodic
-                images along z. This method evaluates every atom for each slab.
+                images along z.
+            layers_per_atom: One selects infinite projection. Larger counts
+                select finite projection unless a projection is explicitly
+                given. For finite projection, cap the number of slices per
+                atom and taper the contribution at the edges. None or a count
+                covering the grid integrates all slices.
 
         Returns:
             None. The configured simulation state is stored on the calculator.
@@ -348,8 +355,7 @@ class MultisliceCalculator:
         self.kth = kth                 # int: Δk=1/L, nk = nx. huge systems waste RAM with ultra-fine Δk. this sparsifies the exitwaves via ::kth
         self.ADF = ADF                 # bool or (inner,outer): allows on-the-fly calculation of the ADF signal
         self.skip_vacuum = skip_vacuum # bool: if True, we skip propagation of probes in locations where there are no atoms
-        _validate_projection(projection)
-        self.projection = projection
+        self.projection, self.layers_per_atom = _resolve_projection(projection, layers_per_atom)
 
         # Set up spatial grids
         xs, ys, zs, lx, ly, lz = grid_from_trajectory(trajectory, sampling=sampling, slice_thickness=slice_thickness)
@@ -504,7 +510,7 @@ class MultisliceCalculator:
         potential = Potential(
             self.xs, self.ys, self.zs, positions, atom_type_names,
             backend=b, kind="kirkland", slice_axis=self.slice_axis,
-            projection=self.projection,
+            projection=self.projection, layers_per_atom=self.layers_per_atom,
         )
         potential.build()
         potential.flatten()
@@ -697,7 +703,7 @@ class MultisliceCalculator:
                             backend=b, kind="kirkland", slice_axis=self.slice_axis,
                             cache_dir=cache_file.parent if self.cache_potentials else None,
                             frame_idx=frame_idx,
-                            projection=self.projection,
+                            projection=self.projection, layers_per_atom=self.layers_per_atom,
                         )
                         potential_static = potential._static_state()
                     else:
