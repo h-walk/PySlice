@@ -5,13 +5,15 @@ import logging
 from functools import lru_cache
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Iterator, Literal, Optional, Union
 
 import numpy as np
 from tqdm import tqdm
 import importlib.resources as resources
 
 from pyslice.backend import Backend, make_backend, to_cpu, to_numpy
+
+from .finite_projection import _KirklandSlabProjector
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +206,22 @@ def _normalize_layers_per_atom(layers_per_atom: int) -> int:
     return 2 * (int(layers_per_atom) // 2) + 1
 
 
+def _validate_projection(projection: Literal["windowed", "finite"], layers_per_atom: int) -> None:
+    """Validate the slicing method and its compatible window width.
+
+    Parameters
+    ----------
+    projection : {"windowed", "finite"}
+        Axial projection method.
+    layers_per_atom : int
+        Normalized axial window width.
+    """
+    if projection not in ("windowed", "finite"):
+        raise ValueError("projection must be 'windowed' or 'finite'.")
+    if projection == "finite" and layers_per_atom != 1:
+        raise ValueError("Use layers_per_atom=1 with projection='finite' to integrate each slab directly.")
+
+
 class Potential:
     """
     Projected electrostatic potential computed via the Kirkland parameterisation.
@@ -230,7 +248,12 @@ class Potential:
         Maximum number of atoms processed per structure-factor batch.
     layers_per_atom : int, optional
         Axial potential window width in slices. Even widths round up to the
-        next odd width. Use 1 for the single-slice projected potential.
+        next odd width. Applies to the windowed method.
+    projection : {"windowed", "finite"}, optional
+        The default windowed method retains the single-slice or multilayer
+        approximation selected by layers_per_atom. The finite method
+        integrates the Kirkland field over each uniform slab, with periodic
+        images along z. The slab faces are half a slice from each z center.
     """
 
     def __init__(
@@ -247,7 +270,15 @@ class Potential:
             chunk_size: int = 2000,
             device: Optional[str] = None,
             layers_per_atom: int = 1,
+            projection: Literal["windowed", "finite"] = "windowed",
     ):
+        self.layers_per_atom = _normalize_layers_per_atom(layers_per_atom)
+        _validate_projection(projection, self.layers_per_atom)
+        if projection == "finite" and kind != "kirkland":
+            raise ValueError("Use kind='kirkland' with projection='finite'.")
+
+        self.projection = projection
+        self._finite_projector = None
         self._backend = make_backend(device) if backend is None else backend
         backend = self._backend
 
@@ -292,19 +323,28 @@ class Potential:
         self.n_slices = len(self.slice_coords)
         self.slice_period = float(to_numpy(self.slice_coords[-1] + self.slice_spacing))
         self._slice_coords_np = to_numpy(self.slice_coords).copy()
+        if self.projection == "finite":
+            centers = np.asarray(to_numpy(zs), dtype=float)
+            if not np.isfinite(centers).all():
+                raise ValueError("Finite projection requires finite z centers.")
+            if self.n_slices > 1:
+                spacing = (centers[-1] - centers[0]) / (self.n_slices - 1)
+                offsets = np.arange(self.n_slices) * spacing
+                if spacing <= 0 or not np.allclose(centers - centers[0], offsets, rtol=2e-7, atol=1e-9):
+                    raise ValueError("Finite projection requires uniformly spaced, increasing z centers.")
+                self.dz = self.slice_spacing = spacing
+                centers = centers[0] + offsets
+            self._slice_coords_np = centers
+            self.slice_period = self.n_slices * self.dz
 
         # ----------------------------------------------------------------
         # k-space frequencies and |q|²
         # ----------------------------------------------------------------
         self.kxs = backend.fftfreq(self.nx, d=self.dx)
         self.kys = backend.fftfreq(self.ny, d=self.dy)
-        qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
-
-        self.layers_per_atom = _normalize_layers_per_atom(layers_per_atom)
         self.kzs = None
         if self.layers_per_atom > 1:
             self.kzs = backend.fftfreq(self.layers_per_atom, d=self.dz)
-            qsq = qsq[:,:,None] + self.kzs[None,None,:] ** 2
 
         self._cache_dir = cache_dir
         self._frame_idx = frame_idx
@@ -326,24 +366,27 @@ class Potential:
         # ----------------------------------------------------------------
         # Precompute form factors (once per unique atom type)
         # ----------------------------------------------------------------
-        if kind == "kirkland":
-            kirkland_params = load_kirkland(backend)
-        
         form_factors = {}
-        for at in unique_types:
-            Z = _resolve_z(at)
+        if self.projection == "finite":
+            self._finite_projector = _KirklandSlabProjector(
+                backend, self.kxs, self.kys, self.dz, self.slice_period,
+                atom_z_np, _read_kirkland_table(kirkland_file), chunk_size,
+            )
+        else:
+            qsq = self.kxs[:, None] ** 2 + self.kys[None, :] ** 2
+            if self.kzs is not None:
+                qsq = qsq[:, :, None] + self.kzs[None, None, :] ** 2
             if kind == "kirkland":
-                form_factors[at] = kirkland_form_factor(qsq, Z, kirkland_params, backend) # f_e(q), Kirkland 2020 Eq. C.15
-            elif kind == "gauss":
-                form_factors[at] = backend.exp(-qsq / 2.0)
-            else:
-                raise ValueError(f"Unknown scattering kind: {kind!r}")
+                kirkland_params = load_kirkland(backend)
+            for at in unique_types:
+                Z = _resolve_z(at)
+                if kind == "kirkland":
+                    form_factors[at] = kirkland_form_factor(qsq, Z, kirkland_params, backend)
+                elif kind == "gauss":
+                    form_factors[at] = backend.exp(-qsq / 2.0)
+                else:
+                    raise ValueError(f"Unknown scattering kind: {kind!r}")
 
-        # ----------------------------------------------------------------
-        # Store everything needed by _calculate_slice
-        # ----------------------------------------------------------------
-        # Keep one host snapshot for slice selection, not a device array that
-        # must be downloaded afresh for every element of every slice.
         self._atom_types = atom_types
         self._atom_z_np = atom_z_np
         self._unique_types = unique_types
@@ -361,10 +404,13 @@ class Potential:
         frame_idx : int or None
             Slice-cache frame identifier.
         """
-        self._positions = np.array(to_numpy(self._backend.asarray(positions)), copy=True)
         self._frame_idx = frame_idx
         self.array = None
-        self._index_slice_atoms()
+        if self._finite_projector is None:
+            self._positions = np.array(to_numpy(self._backend.asarray(positions)), copy=True)
+            self._index_slice_atoms()
+        else:
+            self._positions = np.array(to_numpy(positions), dtype=float, copy=True)
 
     def _static_state(self) -> dict:
         """Extract run-invariant geometry without retaining a frame's volume.
@@ -379,7 +425,8 @@ class Potential:
                  'slice_axis', 'inplane_axis1', 'inplane_axis2', 'slice_coords',
                  'slice_spacing', 'n_slices', 'slice_period', '_slice_coords_np',
                  'kxs', 'kys', 'kzs', '_cache_dir', '_atom_types', '_atom_z_np',
-                 '_unique_types', '_form_factors', '_chunk_size', 'layers_per_atom' )
+                 '_unique_types', '_form_factors', '_chunk_size', 'layers_per_atom',
+                 'projection', '_finite_projector')
         return {name: getattr(self, name) for name in names}
 
     @classmethod
@@ -457,6 +504,29 @@ class Potential:
             if cached.shape == output_shape:
                 return backend.asarray(cached)
 
+        if self._finite_projector is None:
+            result = self._calculate_window(slice_idx, output_shape)
+        else:
+            reciprocal = self._finite_projector.reciprocal_slice(
+                self._positions, self._slice_coords_np[slice_idx],
+            )
+            result = backend.real(backend.ifft2(reciprocal)) * _FE_TO_V / (self.dx * self.dy)
+
+        if cache_file is not None:
+            np.save(cache_file, to_numpy(result))
+        return result
+
+    def _calculate_window(self, slice_idx: int, output_shape: tuple[int, ...]) -> Any:
+        """Calculate the projected plane or its unassembled multilayer window.
+
+        Parameters
+        ----------
+        slice_idx : int
+            Index of the source slice or window center.
+        output_shape : tuple of int
+            Transverse grid shape, optionally followed by the window width.
+        """
+        backend = self._backend
         reciprocal = backend.zeros(output_shape, dtype=backend.complex_dtype)
 
         for at in self._unique_types:
@@ -521,9 +591,6 @@ class Potential:
         # DISCUSSION: are you weirded out by this being V(x,y,z) and not integral(V(x,y,z),dz)? I was. but if zs=[0] (all atoms falling on this infinitely-thin slice), kzs = [0], and it doesn't matter where the atom is: shape_factor's expz = [1]. we have simply "done a bad job" of sampling space, placing the full z-pixel's intensity on this one plane.
         # Expansion to 3D: simply include kzs according to how many layers you want to distribute intensity over. do NOT divide by dz (as we did for dx,dy). dividing by dx,dy takes us from "total intensity falling on this pixel" (binned: reduce your resolution, increase your intensity) which is the natural result of the FFT, to "average intensity" (pixels simply sample the intensity distribution, changing resolution does not change intensity). for dz, we actually do want integrated.
 
-        if cache_file is not None:
-            np.save(cache_file, to_numpy(result))
-
         return result
 
     def _slice_bounds(self, slice_idx: int):
@@ -542,6 +609,8 @@ class Potential:
         stem = f"potential_{self._frame_idx}_{slice_idx}"
         if self.layers_per_atom > 1:
             stem += f"_layers_{self.layers_per_atom}"
+        if self.projection == "finite":
+            stem += "_finite"
         return self._cache_dir / f"{stem}.npy"
 
     def _iter_slices(self) -> Iterator[Any]:
