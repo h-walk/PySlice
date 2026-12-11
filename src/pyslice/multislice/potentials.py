@@ -130,6 +130,8 @@ def kirkland_form_factor(qsq: any, Z: int, kirkland_params: any,
     c = ABCDs[:, 2]
     d = ABCDs[:, 3]
 
+    # Kirkland Eq. C.15 (PDF p. 290): f_e(q)=sum_i a_i/(q^2+b_i)+sum_i c_i exp(-d_i*q^2).
+    # Here qsq=q^2; the next two sums evaluate its Lorentzian and Gaussian terms.
     # Broadcast over spatial dimensions without storing repeated copies
     a3 = a[:, None, None]
     b3 = b[:, None, None]
@@ -384,7 +386,7 @@ class Potential:
         self._atom_types = atom_types
         self._atom_z_np = atom_z_np
         self._unique_types = unique_types
-        self._form_factors = form_factors # e.g. f_e(q), Kirkland 2020 Eq. C.15
+        self._form_factors = form_factors # electron scattering factors f_e(q)
         self._chunk_size = chunk_size
         self._set_frame(positions, frame_idx)
 
@@ -497,6 +499,10 @@ class Potential:
             reciprocal = self._finite_projector.reciprocal_slice(
                 self._positions, slice_idx,
             )
+            # Kirkland Eq. 5.22 (PDF p. 113): v_z(x)=FT^-1[V_z(k)]. For one slab,
+            # v_Δz(x,y)=FT_xy^-1[V_Δz(kx,ky)], V_Δz=FT_xy[∫_slab V(x,y,z)dz].
+            # ΔkxΔky=1/(nx*ny*dx*dy), so
+            # normalized ifft2 needs the factor 1/(dx*dy).
             result = backend.real(backend.ifft2(reciprocal)) * _FE_TO_V / (self.dx * self.dy)
 
         if cache_file is not None:
@@ -533,7 +539,9 @@ class Potential:
                 atx = atomsx[start:end]
                 aty = atomsy[start:end]
 
-                # exp(−2πi kx x) summed over atoms  →  shape factor
+                # Kirkland Eq. 5.23 (PDF p. 113): F(q)=sum_j f_ej(q)*exp(2pi*i*q.x_j).
+                # Here phase=exp(-2pi*i*k.r); ifft2's positive exponent then places
+                # each translated atom at r_j.
                 expx = backend.exp(
                     -1j * 2 * np.pi * self.kxs[None, :] * atx[:, None])
                 expy = backend.exp(
@@ -544,7 +552,11 @@ class Potential:
 
         # Transform to real space and apply physical prefactor
         real_space = backend.real(backend.ifft2(reciprocal))
-        # Kirkland Eq. C.1:  V_proj = (2πℏ²/m_e) / (dx·dy) × IFFT(S · f_e)
+        # Kirkland Eq. 5.22 (PDF p. 113): v_z(x)=FT^-1[V_z(k)]. The full-z
+        # projection is Eq. C.20 (PDF pp. 292–293): V_z(x,y)=∫[-∞,∞]V(x,y,z)dz
+        # =4pi^2*a0*e*sum_i a_i*K0(2pi*r*sqrt(b_i))
+        # +2pi^2*a0*e*sum_i (c_i/d_i)*exp(-pi^2*r^2/d_i), r^2=x^2+y^2.
+        # The FFT cell-area factor is 1/(dx*dy); _FE_TO_V converts to volts.
         result = real_space * _FE_TO_V / (self.dx * self.dy)
 
         return result

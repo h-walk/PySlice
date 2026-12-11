@@ -1,4 +1,4 @@
-import sys,os
+import sys,os,time
 try:
     import pyslice
 except ModuleNotFoundError:
@@ -12,29 +12,42 @@ dump="inputs/hBN_truncated.lammpstrj"
 dt=.005
 types={1:"B",2:"N"}
 
+th = .01 ; L = 5 ; tail = 0.01
+
 #steps = ["generate","propagate","HAADF"]
-steps = ["HAADF"]
+#steps = ["HAADF"]
+steps = ["generate"]
+
 
 # LOAD MD OUTPUT
 trajectory=Loader(dump,timestep=dt,atom_mapping=types).load()
 trajectory = trajectory.fold_positions_to_orthogonal_box()
 sxyz = trajectory.extent
 trajectory = trajectory.slice_positions(x_range=[0,sxyz[0]/30],y_range=[0,sxyz[1]/30])
+if L > 1:
+    trajectory = trajectory.tile_positions([1,1,L])
 #trajectory.plot(view='xy')
 
 if "generate" in steps or "propagate" in steps:
     # TEST GENERATION OF THE POTENTIAL
     positions = trajectory.positions[0]
     atom_types=trajectory.atom_types
-    xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0.5)
+    xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=th)
+    start = time.time()
     potential_1 = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", projection="infinite")
     potential_1.build()
-    potential_1.plot(view="3d")
+    dt_1 = time.time()-start
+    print("took",dt_1)
+    #potential_1.plot(view="3d")
     ary_1=potential_1.array  # ".array" converts torch tensor to CPU numpy array automatically if required
-    xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=0.1)
-    potential_N = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", projection="finite")
+    xs,ys,zs,lx,ly,lz=grid_from_trajectory(trajectory,sampling=0.1,slice_thickness=th)
+    start = time.time()
+    potential_N = Potential(xs, ys, zs, positions, atom_types, kind="kirkland", projection="finite", tail_tolerance=tail)
     potential_N.build()
-    potential_N.plot(view="3d")
+    dt_N = time.time()-start
+    print("took",dt_N)
+    print("dt_N/dt_1",dt_N/dt_1)
+    #potential_N.plot(view="3d")
     ary_N=potential_N.array
     # Summing finite slices should recover the full projected potential.
     print(np.nanmax(np.sum(np.asarray(ary_1),axis=2)/np.sum(np.asarray(ary_N),axis=2)))
@@ -60,14 +73,14 @@ if "HAADF" in steps:
     probe_ys = np.linspace(0,trajectory.extent[1],16)
 
     calculator_1=MultisliceCalculator()
-    calculator_1.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=.5,probe_xs=probe_xs,probe_ys=probe_ys,projection="infinite")
+    calculator_1.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=th,probe_xs=probe_xs,probe_ys=probe_ys,projection="infinite")
     exitwaves_1 = calculator_1.run()
     haadf_1=HAADFData(exitwaves_1)
     ary_1=haadf_1.calculateADF(preview=False) # use preview=True to view the collection angles of the ADF detector in reciprocal space
     #haadf_1.plot()
 
     calculator_N=MultisliceCalculator()
-    calculator_N.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=.1,probe_xs=probe_xs,probe_ys=probe_ys,loop_probes=10,projection="finite")
+    calculator_N.setup(trajectory,aperture=30,voltage_eV=100e3,sampling=.1,slice_thickness=th,probe_xs=probe_xs,probe_ys=probe_ys,loop_probes=10,projection="finite")
     exitwaves_N = calculator_N.run()
     haadf_N=HAADFData(exitwaves_N)
     ary_N=haadf_N.calculateADF(preview=False) # use preview=True to view the collection angles of the ADF detector in reciprocal space
