@@ -88,17 +88,14 @@ wave.show(filename="diffraction.png")         # calibrated axes, via sea-eco
 By default, PySlice uses infinite projection and puts each atom's full
 projected potential into one slice. To use the 3D Kirkland potential, set
 `projection="finite"` in `calculator.setup()`. This integrates the potential
-through each slice with periodic images along the beam direction.
+through every slice with periodic images along the beam direction.
 
-Finite projection chooses a window for each element automatically.
-`tail_tolerance=0.01` (the default) bounds the discarded fraction of each
-atom's potential after summing over the transverse grid. The window follows
-each atom and smoothly tapers its contribution at the edges. Use
-`tail_tolerance=None` with finite projection to integrate every slice.
-
-You can override the automatic window with `layers_per_atom=11`, for example.
-A count of two or more selects finite projection automatically, and a count
-of one selects infinite projection.
+To speed up finite projection, pass a `tail_tolerance` such as `0.01`. PySlice
+automatically chooses a window for each element and adds each atom's omitted
+tail to the retained end slice on the same side. The tolerance bounds the
+fraction of the atom's potential moved, summed over the transverse grid.
+Adding the slices still gives the full projected potential. As an atom moves,
+its tail can jump to the next slice when the window shifts.
 
 ## Units, and the two that bite
 

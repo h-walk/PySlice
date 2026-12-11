@@ -8,6 +8,7 @@ from scipy.integrate import quad
 
 from pyslice.backend import NumpyBackend
 from pyslice.multislice.calculators import MultisliceCalculator
+from pyslice.multislice.finite_projection import _layers_for_tail_tolerance
 from pyslice.multislice.potentials import Potential, _FE_TO_V, load_kirkland
 from pyslice.multislice.trajectory import Trajectory
 
@@ -47,9 +48,9 @@ def test_finite_slice_matches_quadrature(n_slices: int) -> None:
         np.testing.assert_allclose(observed[i, j], expected * phase, atol=1e-11, rtol=1e-10)
 
 
-@pytest.mark.parametrize("n_slices", [1, 12])
+@pytest.mark.parametrize("n_slices", [1, 40])
 def test_finite_slabs_sum_to_full_projection(n_slices: int) -> None:
-    """Integrating a complete axial period preserves the fully projected potential."""
+    """By default, finite slabs sum to the fully projected potential."""
     backend = NumpyBackend()
     xy = np.arange(20) * 0.2
     z = np.arange(n_slices) * 0.2
@@ -58,7 +59,7 @@ def test_finite_slabs_sum_to_full_projection(n_slices: int) -> None:
         Potential(xy, xy, z, positions, ["C", "Si"], backend=backend),
         Potential(
             xy, xy, z, positions, ["C", "Si"], backend=backend,
-            projection="finite", tail_tolerance=None,
+            projection="finite",
         ),
     )
     assert potentials[0].projection == "infinite"
@@ -123,73 +124,67 @@ def test_finite_calculator_streams_multiple_frames_and_uses_its_own_cache(
     assert not np.allclose(projected_waves, finite_waves)
     assert not np.allclose(finite_waves[:, 0], finite_waves[:, 1])
     np.testing.assert_array_equal(reload.run().array, finite_waves)
-    assert finite.tail_tolerance == 0.01
-    assert list(finite.output_dir.glob("potential_*_finite_tail_0.01.npy"))
+    assert finite.tail_tolerance is None
+    assert list(finite.output_dir.glob("potential_*_finite.npy"))
 
 
-@pytest.mark.parametrize("layers", [3, 4])
-def test_layer_limit_counts_nearby_periodic_slices(layers: int) -> None:
-    """Limit contributions to the requested count, including across the cell seam."""
-    grid = np.arange(12) * 0.1
+def test_finite_cutoff_integrates_each_tail_into_its_own_end_slice(tmp_path: Path) -> None:
+    """Each end slice includes the entire omitted tail on its side of the atom."""
+    xy = np.arange(12) * 0.2
+    dz = 0.2
+    z = 0.65 + np.arange(41) * dz
+    tolerance = 0.01
     backend = NumpyBackend()
-    for depth in (0.0, 0.05, 0.07, 0.15, 1.18):
-        potential = Potential(
-            grid, grid, grid, [[0.6, 0.6, depth]], ["C"],
-            backend=backend, layers_per_atom=layers,
-        )
-        assert potential.projection == "finite"
-        potential.build()
-        active = np.count_nonzero(np.any(potential.array, axis=(0, 1)))
-        assert layers - 1 <= active <= layers
-
-    assert np.any(potential.array[:, :, 0])
-    assert np.any(potential.array[:, :, -1])
-
-
-def test_layer_limit_fades_a_slice_to_zero_at_its_edge() -> None:
-    """An atom moving out of range produces a vanishing change in that slice."""
-    grid = np.arange(12) * 0.2
-    backend = NumpyBackend()
-    center_index = 3
-    edge = grid[center_index] + 0.3
-    changes = []
-    for step in (1e-3, 1e-5):
-        before, after = [
-            Potential(
-                grid, grid, grid, [[0.6, 0.6, edge + offset]], ["C"],
-                backend=backend, projection="finite", layers_per_atom=3,
-            )._calculate_slice(center_index)
-            for offset in (-step, step)
-        ]
-        assert np.count_nonzero(after) == 0
-        changes.append(np.linalg.norm(before))
-    assert 0 < changes[1] < changes[0] / 1000
+    carbon = load_kirkland(backend)[5]
+    limit = _layers_for_tail_tolerance(carbon, dz, len(z), tolerance)
+    assert limit < len(z)
+    position = [[0.6, 0.6, z[0]]]
+    options = dict(backend=backend, projection="finite")
+    full = Potential(xy, xy, z, position, ["C"], **options)
+    limited = Potential(
+        xy, xy, z, position, ["C"], tail_tolerance=tolerance,
+        cache_dir=tmp_path, frame_idx=0, **options,
+    )
+    # The atom sits at the periodic seam and the odd grid puts the opposite
+    # point on a slab face, so each complete slice belongs to one side.
+    first = 1 - (limit + 1) // 2
+    last = first + limit - 1
+    left, right = first % len(z), last
+    np.save(tmp_path / f"potential_0_{left}_finite_tail_0.01.npy", np.zeros((len(xy), len(xy))))
+    full.build()
+    limited.build()
+    offsets = (np.arange(len(z)) + len(z) // 2) % len(z) - len(z) // 2
+    np.testing.assert_allclose(limited.array[:, :, left], full.array[:, :, offsets <= first].sum(axis=2),
+                               rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(limited.array[:, :, right], full.array[:, :, offsets >= last].sum(axis=2),
+                               rtol=1e-11, atol=1e-12)
+    assert (tmp_path / f"potential_0_{left}_finite_tail_to_ends_0.01.npy").exists()
 
 
-def test_layer_limit_covers_entire_grid_without_taper() -> None:
-    """A limit covering the whole grid recovers unrestricted finite projection."""
+def test_automatic_finite_cutoff_retains_entire_short_grid() -> None:
+    """Retain all slices when a shorter window would exceed the tail budget."""
     grid = np.arange(5) * 0.2
     backend = NumpyBackend()
-    options = dict(backend=backend, projection="finite", tail_tolerance=None)
+    options = dict(backend=backend, projection="finite")
     position = [[0.4, 0.6, 0.43]]
     full = Potential(grid, grid, grid, position, ["C"], **options)
-    capped = Potential(grid, grid, grid, position, ["C"], layers_per_atom=len(grid), **options)
+    capped = Potential(grid, grid, grid, position, ["C"], tail_tolerance=0.01, **options)
     full.build()
     capped.build()
     np.testing.assert_array_equal(capped.array, full.array)
 
 
-def test_layer_limit_selects_projection_and_partitions_calculator_cache(
+def test_finite_tail_tolerance_partitions_calculator_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One layer aliases the default and capped finite runs get separate caches."""
+    """Default finite runs integrate every slice and tolerance gets its own cache."""
     monkeypatch.setenv("PYSLICE_BACKEND", "numpy")
     positions = np.array([[[1.0, 1.5, 0.43]], [[1.0, 1.5, 0.46]]])
     trajectory = Trajectory(
         atom_types=np.array(["C"]),
         positions=positions,
         velocities=np.zeros_like(positions),
-        box_matrix=np.diag([3.2, 3.2, 1.6]),
+        box_matrix=np.diag([3.2, 3.2, 8.0]),
         timestep=0.005,
     )
 
@@ -203,35 +198,33 @@ def test_layer_limit_selects_projection_and_partitions_calculator_cache(
         return calc
 
     infinite = setup()
-    one_layer = setup(layers_per_atom=1)
-    full = setup(projection="finite", tail_tolerance=None)
-    automatic = setup(projection="finite")
+    full = setup(projection="finite")
+    automatic = setup(projection="finite", tail_tolerance=0.01)
     tighter = setup(projection="finite", tail_tolerance=0.001)
-    capped = setup(layers_per_atom=3)
-    assert one_layer.projection == infinite.projection == "infinite"
-    assert one_layer.cache_key == infinite.cache_key
-    assert capped.projection == "finite"
-    assert len({calc.cache_key for calc in (full, automatic, tighter, capped, infinite)}) == 5
-    assert capped.cache_key == setup(
-        projection="finite", layers_per_atom=3, tail_tolerance=0.001,
-    ).cache_key
-    assert not np.allclose(capped.run().array, full.run().array)
-    assert list(capped.output_dir.glob("potential_*_finite_layers_3.npy"))
-    assert list(full.output_dir.glob("potential_*_finite.npy"))
+    assert infinite.projection == "infinite"
+    assert full.cache_key == setup(projection="finite", tail_tolerance=None).cache_key
+    assert len({calc.cache_key for calc in (full, automatic, tighter, infinite)}) == 4
+    automatic.run()
+    full.run()
+    middle = full.nz // 2
+    limited_slice = np.load(automatic.output_dir / f"potential_0_{middle}_finite_tail_to_ends_0.01.npy")
+    full_slice = np.load(full.output_dir / f"potential_0_{middle}_finite.npy")
+    assert np.count_nonzero(limited_slice) == 0
+    assert np.any(full_slice)
 
 
 @pytest.mark.parametrize("symbol", ["B", "N"])
 @pytest.mark.parametrize("tolerance", [0.01, 0.001])
-def test_automatic_finite_cutoff_bounds_discarded_potential(symbol: str, tolerance: float) -> None:
-    """Bound the total tapered tail throughout a slice and at the periodic seam."""
+def test_automatic_finite_cutoff_bounds_moved_potential(symbol: str, tolerance: float) -> None:
+    """Conserve the projection and bound the potential moved to the ends."""
     xy = np.arange(6) * 0.2
     z = np.arange(100) * 0.1
     backend = NumpyBackend()
-    for depth in (0.0, 0.025, 0.05, 5.072, 9.98):
+    for depth in (0.0, 0.025, 0.05 - 1e-8, 0.05, 0.05 + 1e-8, 5.072, 9.98):
         position = [[0.45, 0.53, depth]]
         full = Potential(
             xy, xy, z, position, [symbol], backend=backend,
-            projection="finite", tail_tolerance=None,
+            projection="finite",
         )
         limited = Potential(
             xy, xy, z, position, [symbol], backend=backend,
@@ -239,6 +232,10 @@ def test_automatic_finite_cutoff_bounds_discarded_potential(symbol: str, toleran
         )
         full.build()
         limited.build()
-        discarded = (full.array.sum() - limited.array.sum()) / full.array.sum()
-        assert 0 < discarded <= tolerance
-        assert np.count_nonzero(np.any(limited.array, axis=(0, 1))) < len(z)
+        np.testing.assert_allclose(limited.array.sum(axis=2), full.array.sum(axis=2),
+                                   rtol=1e-11, atol=1e-12)
+        retained = np.any(limited.array, axis=(0, 1))
+        moved = full.array[:, :, ~retained].sum() / full.array.sum()
+        assert 0 < moved <= tolerance
+        slice_change = (limited.array - full.array).sum(axis=(0, 1))
+        assert np.count_nonzero(slice_change > 1e-10) == 2

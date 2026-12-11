@@ -6,7 +6,6 @@ from tqdm import tqdm
 import time, os
 import hashlib
 
-from .finite_projection import DEFAULT_TAIL_TOLERANCE
 from .potentials import Potential, _resolve_projection, grid_from_trajectory
 from .multislice import Probe, PrismProbe, Propagate, create_batched_probes, _propagation_operators
 from .trajectory import Trajectory
@@ -127,7 +126,6 @@ class MultisliceCalculator:
         return {
             "slice_axis": int(self.slice_axis),
             "projection": self.projection,
-            "layers_per_atom": self.layers_per_atom,
             "tail_tolerance": self.tail_tolerance,
             "dx": float(self.dx),
             "dy": float(self.dy),
@@ -207,8 +205,7 @@ class MultisliceCalculator:
         skip_vacuum=False,
         potential_cache_max_bytes: int = 16 * 1024**2,
         projection: Literal["infinite", "finite"] | None = None,
-        layers_per_atom: int | None = None,
-        tail_tolerance: float | None = DEFAULT_TAIL_TOLERANCE,
+        tail_tolerance: float | None = None,
         **kwargs,
     ):
         """
@@ -268,14 +265,10 @@ class MultisliceCalculator:
                 projected potential to one slice. Use "finite" to integrate
                 the 3D Kirkland potential through each slice with periodic
                 images along z.
-            layers_per_atom: One selects infinite projection. Larger counts
-                select finite projection unless a projection is explicitly
-                given. For finite projection, cap the number of slices per
-                atom and taper the contribution at the edges. A count covering
-                the grid integrates all slices.
-            tail_tolerance: For finite projection without a manual layer limit,
-                bound the discarded fraction of each atom's transversely
-                integrated potential (default 0.01). Use None for all slices.
+            tail_tolerance: In finite projection, bound the fraction of each
+                atom's transversely integrated potential moved into the end
+                slices. The default None integrates all slices at their
+                original depth.
 
         Returns:
             None. The configured simulation state is stored on the calculator.
@@ -361,9 +354,7 @@ class MultisliceCalculator:
         self.kth = kth                 # int: Δk=1/L, nk = nx. huge systems waste RAM with ultra-fine Δk. this sparsifies the exitwaves via ::kth
         self.ADF = ADF                 # bool or (inner,outer): allows on-the-fly calculation of the ADF signal
         self.skip_vacuum = skip_vacuum # bool: if True, we skip propagation of probes in locations where there are no atoms
-        self.projection, self.layers_per_atom, self.tail_tolerance = _resolve_projection(
-            projection, layers_per_atom, tail_tolerance,
-        )
+        self.projection, self.tail_tolerance = _resolve_projection(projection, tail_tolerance)
 
         # Set up spatial grids
         xs, ys, zs, lx, ly, lz = grid_from_trajectory(trajectory, sampling=sampling, slice_thickness=slice_thickness)
@@ -518,7 +509,7 @@ class MultisliceCalculator:
         potential = Potential(
             self.xs, self.ys, self.zs, positions, atom_type_names,
             backend=b, kind="kirkland", slice_axis=self.slice_axis,
-            projection=self.projection, layers_per_atom=self.layers_per_atom,
+            projection=self.projection,
             tail_tolerance=self.tail_tolerance,
         )
         potential.build()
@@ -712,7 +703,7 @@ class MultisliceCalculator:
                             backend=b, kind="kirkland", slice_axis=self.slice_axis,
                             cache_dir=cache_file.parent if self.cache_potentials else None,
                             frame_idx=frame_idx,
-                            projection=self.projection, layers_per_atom=self.layers_per_atom,
+                            projection=self.projection,
                             tail_tolerance=self.tail_tolerance,
                         )
                         potential_static = potential._static_state()

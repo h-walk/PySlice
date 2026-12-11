@@ -7,11 +7,9 @@ from scipy.special import erf, erfc
 
 from pyslice.backend import Backend
 
-DEFAULT_TAIL_TOLERANCE = 0.01
-
 
 def _gaussian_slab_fraction(
-    distance: np.ndarray, half_width: float, period: float, d: float,
+    distance: np.ndarray, half_width: float | np.ndarray, period: float, d: float,
 ) -> np.ndarray:
     """Integrate a normalized periodic axial Gaussian over each slab.
 
@@ -19,8 +17,10 @@ def _gaussian_slab_fraction(
     ----------
     distance : ndarray
         Distance from each atom to the nearest image of the slice center.
-    half_width, period : float
-        Half the slice thickness and the length of the periodic cell in Å.
+    half_width : float or ndarray
+        Half the integration width in Å, either shared or one per distance.
+    period : float
+        Length of the periodic cell in Å.
     d : float
         Kirkland Gaussian coefficient in reciprocal space.
 
@@ -29,6 +29,7 @@ def _gaussian_slab_fraction(
     ndarray
         Fraction of the fully projected Gaussian in this slice, per atom.
     """
+    half_width = np.asarray(half_width)[..., None]
     if np.sqrt(d) >= period:
         # Broad real-space Gaussian: exp(-d (m / L)^2) makes modes |m| > 6
         # negligible in double precision. Integrate each mode across the slab.
@@ -36,7 +37,7 @@ def _gaussian_slab_fraction(
         width_fraction = 2 * half_width / period
         amplitude = np.exp(-d * (modes / period)**2) * np.sinc(modes * width_fraction)
         phase = 2 * np.pi * distance[:, None] * modes / period
-        return width_fraction * (1 + 2 * (np.cos(phase) @ amplitude))
+        return width_fraction[..., 0] * (1 + 2 * np.sum(np.cos(phase) * amplitude, axis=1))
 
     # Narrow real-space Gaussian: images farther than two periods away have
     # integrated weight below double-precision roundoff.
@@ -61,7 +62,8 @@ def _layers_for_tail_tolerance(
     n_slices : int
         Number of slices in the periodic cell.
     tolerance : float
-        Maximum discarded fraction of the transversely integrated potential.
+        Maximum fraction of the transversely integrated potential moved into
+        the end slices from outside the window.
 
     Returns
     -------
@@ -75,13 +77,13 @@ def _layers_for_tail_tolerance(
     gaussian_rate = np.pi / np.sqrt(d)
     roundoff = 4 * np.spacing(n_slices * spacing)
 
-    lo, hi = 1, n_slices
+    lo, hi = min(3, n_slices), n_slices
     while lo < hi:
         layers = (lo + hi) // 2
-        # The taper occupies half a slice and the integral another half on
-        # the near side. Count the entire tail beyond the nearest affected
-        # face as lost. Periodic wrapping can only reduce that loss, since
-        # some of the distant tail falls inside the window in other cells.
+        # Leave half a slice of margin inside the nearest possible outer
+        # face of the retained window. Count the entire nonperiodic tail
+        # beyond that distance as moved. Periodic wrapping can only reduce
+        # this bound because some of that tail lands in retained slices.
         radius = max(0, (layers - 2) * spacing / 2 - roundoff)
         tail = np.sum(lorentzian * np.exp(-lorentzian_rate * radius)
                       + c * erfc(gaussian_rate * radius))
@@ -108,13 +110,13 @@ class _KirklandSlabProjector:
         backend: Backend,
         kxs: Any,
         kys: Any,
+        first_center: float,
         spacing: float,
-        period: float,
+        n_slices: int,
         atomic_numbers: np.ndarray,
         parameters: np.ndarray,
         chunk_size: int,
-        layers_per_atom: int | None = None,
-        tail_tolerance: float | None = DEFAULT_TAIL_TOLERANCE,
+        tail_tolerance: float | None = None,
     ) -> None:
         """Precompute coefficients and atom groups for the fixed simulation grid.
 
@@ -124,29 +126,31 @@ class _KirklandSlabProjector:
             Backend owning the reciprocal grid and computing the slice.
         kxs, kys : array_like
             FFT frequencies in cycles per Å.
-        spacing, period : float
-            Uniform slice thickness and periodic cell length in Å.
+        first_center, spacing : float
+            First slice center and uniform slice thickness in Å.
+        n_slices : int
+            Number of slices in the periodic cell.
         atomic_numbers : ndarray
             One atomic number for every atom, in trajectory order.
         parameters : ndarray
             Kirkland coefficients with shape (element, term, coefficient).
         chunk_size : int
             Upper bound on the atom batch size.
-        layers_per_atom : int or None
-            Manual maximum number of destination slices per atom.
         tail_tolerance : float or None
-            For automatic limits, the maximum discarded fraction of the
-            transversely integrated potential. None uses every slice.
+            Maximum fraction of the transversely integrated potential moved
+            into the end slices. None uses every slice.
         """
         if chunk_size < 1:
             raise ValueError("Use a positive chunk_size for finite Kirkland projection.")
         self._backend = backend
         self._kxs = kxs
         self._kys = kys
+        self._first_center = first_center
+        self._spacing = spacing
+        self._n_slices = n_slices
         self._half_width = spacing / 2
+        period = n_slices * spacing
         self._period = period
-        n_slices = round(period / spacing)
-        edge_roundoff = 4 * np.spacing(period)
         self._shape = (len(kxs), len(kys))
         # A batch temporarily holds several arrays of shape (atom, kx, ky).
         self._chunk_size = min(chunk_size, max(1, 2**18 // (self._shape[0] * self._shape[1])))
@@ -158,12 +162,9 @@ class _KirklandSlabProjector:
                 raise ValueError(f"Finite Kirkland projection has no coefficients for atomic number {number}.")
             coefficients = parameters[number - 1]
             a, b, c, d = coefficients.T
-            limit = layers_per_atom
-            if limit is None and tail_tolerance is not None:
+            limit = n_slices
+            if tail_tolerance is not None:
                 limit = _layers_for_tail_tolerance(coefficients, spacing, n_slices, tail_tolerance)
-            radius = None
-            if limit is not None and limit < n_slices:
-                radius = limit * self._half_width - edge_roundoff
             k_squared = q_squared[None, :, :] + backend.asarray(b)[:, None, None]
             rate = 2 * np.pi * backend.sqrt(k_squared)
             normalization = -backend.expm1(-period * rate)
@@ -172,17 +173,17 @@ class _KirklandSlabProjector:
                 -backend.asarray(d)[:, None, None] * q_squared
             )
             indices = np.flatnonzero(atomic_numbers == number)
-            self._elements[number] = (indices, rate, amplitude, gaussian, d, radius)
+            self._elements[number] = (indices, rate, amplitude, gaussian, d, limit)
 
-    def reciprocal_slice(self, positions: np.ndarray, center: float) -> Any:
+    def reciprocal_slice(self, positions: np.ndarray, slice_idx: int) -> Any:
         """Sum the finite projected form factors for one destination slice.
 
         Parameters
         ----------
         positions : ndarray
             Atom positions in Å in the constructor's atom order.
-        center : float
-            Center of the fixed slab in Å.
+        slice_idx : int
+            Index of the destination slice.
 
         Returns
         -------
@@ -192,26 +193,36 @@ class _KirklandSlabProjector:
         backend = self._backend
         reciprocal = backend.zeros(self._shape, dtype=backend.complex_dtype)
         half_width, period = self._half_width, self._period
-        for indices, rates, amplitudes, gaussians, widths, radius in self._elements.values():
-            distances = np.abs((center - positions[indices, 2] + period / 2) % period - period / 2)
-            weights = None
-            if radius is not None:
-                # Center the window on each atom. Fade over the final half
-                # slice spacing and discard atoms at zero weight before
-                # computing their integrated form factors on the FFT grid.
-                edge_fraction = (radius - distances) / half_width
-                included = edge_fraction > 0
+        center = self._first_center + slice_idx * self._spacing
+        for indices, rates, amplitudes, gaussians, widths, limit in self._elements.values():
+            at_end = None
+            if limit < self._n_slices:
+                # Use the same consecutive slice window for every destination
+                # so each atom has exactly two ends, including at a tie.
+                depth = (positions[indices, 2] - self._first_center) % period
+                first = np.floor(depth / self._spacing - limit / 2).astype(np.intp) + 1
+                offset = (slice_idx - first) % self._n_slices
+                included = offset < limit
                 indices = indices[included]
-                distances = distances[included]
-                fraction = np.minimum(edge_fraction[included], 1)
-                weights = fraction**2 * (3 - 2 * fraction)
+                offset = offset[included]
+                at_end = (offset == 0) | (offset == limit - 1)
 
             for start in range(0, len(indices), self._chunk_size):
                 batch = slice(start, start + self._chunk_size)
                 atoms = positions[indices[batch]]
-                distance = distances[batch]
+                distance = np.abs((center - atoms[:, 2] + period / 2) % period - period / 2)
                 lower = np.maximum(distance - half_width, 0)
                 upper = distance + half_width
+                gaussian_center = distance
+                gaussian_half_width = half_width
+                if at_end is not None:
+                    # Extend the outer face to the point opposite the atom
+                    # in the periodic cell. This assigns the whole omitted
+                    # tail on this side to the end slice in one integral.
+                    extension = np.where(at_end[batch], np.maximum(period / 2 - upper, 0), 0)
+                    upper += extension
+                    gaussian_center = distance + extension / 2
+                    gaussian_half_width = half_width + extension / 2
                 width = backend.asarray(upper - lower)[:, None, None]
                 lower = backend.asarray(lower)[:, None, None]
                 upper = backend.asarray(upper)[:, None, None]
@@ -228,13 +239,13 @@ class _KirklandSlabProjector:
                     negative = -backend.expm1(-rate * reflected) * (
                         1 + backend.exp(-rate * (period - reflected))
                     )
-                    gaussian_weight = _gaussian_slab_fraction(distance, half_width, period, d)
+                    gaussian_weight = _gaussian_slab_fraction(
+                        gaussian_center, gaussian_half_width, period, d,
+                    )
                     form_factor += amplitude * (positive + negative)
                     form_factor += gaussian * backend.asarray(gaussian_weight)[:, None, None]
 
                 phase_x = backend.exp(-2j * np.pi * backend.asarray(atoms[:, 0, None]) * self._kxs)
                 phase_y = backend.exp(-2j * np.pi * backend.asarray(atoms[:, 1, None]) * self._kys)
-                if weights is not None:
-                    phase_x = phase_x * backend.asarray(weights[batch])[:, None]
                 reciprocal += backend.sum(form_factor * phase_x[:, :, None] * phase_y[:, None, :], axis=0)
         return reciprocal
